@@ -6,6 +6,7 @@ import { useCallback, useEffect, useState } from 'react'
 import {
   Baby,
   BarChart3,
+  CalendarDays,
   Camera,
   ChevronDown,
   ClipboardCheck,
@@ -33,6 +34,7 @@ const MENU_ITEMS: MenuItem[] = [
   { href: '/', label: '返回学习台 / 今日', icon: Home },
   { href: '/parent/approvals', label: '审核中心', icon: ClipboardCheck },
   { href: '/growth', label: '成长档案', icon: Camera },
+  { href: '/timetable', label: '周课表', icon: CalendarDays },
   { href: '/stats', label: '学习统计', icon: BarChart3 },
 ]
 

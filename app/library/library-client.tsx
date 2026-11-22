@@ -12,6 +12,7 @@ import {
   fetchMediaList,
   type MediaRow,
 } from '@/lib/supabase-queries'
+import { cn } from '@/lib/utils'
 
 /** ISO 时间 → "2026-10-23 22:15" */
 function formatUploadTime(iso: string) {
@@ -58,7 +59,7 @@ export default function LibraryPage() {
 
   const [items, setItems] = useState<MediaRow[]>([])
   const [loading, setLoading] = useState(true)
-  const [courseFilter, setCourseFilter] = useState<string | null>(courseParam)
+  const [selectedCourse, setSelectedCourse] = useState<string>(courseParam ?? '全部')
   const [dateFilter, setDateFilter] = useState('')
   const [deletingId, setDeletingId] = useState<string | null>(null)
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
@@ -81,7 +82,7 @@ export default function LibraryPage() {
 
   // URL 参数变化时同步课程筛选
   useEffect(() => {
-    setCourseFilter(courseParam)
+    setSelectedCourse(courseParam ?? '全部')
   }, [courseParam])
 
   // latest=1：数据加载后，把日期筛选定位到该课程最近一次上传的日期
@@ -93,10 +94,20 @@ export default function LibraryPage() {
     if (dates.length > 0) setDateFilter(dates.reduce((a, b) => (a > b ? a : b)))
   }, [latestParam, courseParam, items])
 
+  // 去重后的课程名称（空名称归入「未分类」）
+  const courseNames = useMemo(() => {
+    const names = new Set<string>()
+    for (const it of items) names.add(it.course_name?.trim() || '未分类')
+    return [...names].sort((a, b) => a.localeCompare(b, 'zh-CN'))
+  }, [items])
+
   // 先按课程名称过滤，再按日期过滤
   const byCourse = useMemo(
-    () => (courseFilter ? items.filter((it) => (it.course_name ?? '') === courseFilter) : items),
-    [items, courseFilter],
+    () =>
+      selectedCourse === '全部'
+        ? items
+        : items.filter((it) => (it.course_name?.trim() || '未分类') === selectedCourse),
+    [items, selectedCourse],
   )
   const filtered = useMemo(
     () => (dateFilter ? byCourse.filter((it) => it.media_date === dateFilter) : byCourse),
@@ -140,20 +151,28 @@ export default function LibraryPage() {
     <>
       <PageHeader title={isChild ? '课程资料' : '本周资料库'} subtitle={isChild ? undefined : '按课程分组，点击卡片查看详情'} />
       <div className="flex flex-col gap-4 px-4 pb-4">
-        {/* 课程筛选（今日页 teacher 任务跳入时出现） */}
-        {courseFilter && (
-          <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-3 py-1 text-sm text-primary">
-              课程：{courseFilter}
-              <button
-                type="button"
-                onClick={() => setCourseFilter(null)}
-                aria-label="清除课程筛选"
-                className="opacity-70 transition-opacity hover:opacity-100"
-              >
-                <X className="size-3.5" aria-hidden="true" />
-              </button>
-            </span>
+        {/* 课程筛选：横向可滑动的胶囊按钮 */}
+        {courseNames.length > 0 && (
+          <div className="flex gap-2 overflow-x-auto px-1 pb-2 whitespace-nowrap">
+            {['全部', ...courseNames].map((name) => {
+              const active = selectedCourse === name
+              return (
+                <button
+                  key={name}
+                  type="button"
+                  onClick={() => setSelectedCourse(name)}
+                  aria-pressed={active}
+                  className={cn(
+                    'max-w-[12rem] shrink-0 truncate rounded-full px-4 py-1.5 text-sm font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                    active
+                      ? 'bg-primary text-primary-foreground'
+                      : 'bg-muted text-foreground hover:bg-muted/70',
+                  )}
+                >
+                  {name}
+                </button>
+              )
+            })}
           </div>
         )}
 
@@ -207,8 +226,8 @@ export default function LibraryPage() {
           <p className="rounded-xl border border-dashed p-8 text-center text-sm text-muted-foreground">
             {dateFilter
               ? '这一天还没有上传资料'
-              : courseFilter
-                ? `「${courseFilter}」还没有上传资料`
+              : selectedCourse !== '全部'
+                ? '该课程下暂时没有资料'
                 : '还没有任何资料，去「上传」页添加吧'}
           </p>
         ) : (

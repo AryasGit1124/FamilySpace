@@ -40,11 +40,22 @@ type Props = {
   onAddedOrEdited?: () => Promise<void> | void
   /** 编辑模式：传入后回填 + 标题变成"编辑课程" */
   editing?: ScheduleEditData | null
+  /** 新增模式预填：周几（例如从周课表空格进入） */
+  defaultWeekday?: Weekday
+  /** 新增模式预填：开始时间 "HH:MM" */
+  defaultStartTime?: string
 }
 
 type TaskSourceMode = 'new' | 'existing'
 
-export function AddScheduleDialog({ open, onOpenChange, onAddedOrEdited, editing }: Props) {
+export function AddScheduleDialog({
+  open,
+  onOpenChange,
+  onAddedOrEdited,
+  editing,
+  defaultWeekday,
+  defaultStartTime,
+}: Props) {
   const [subjects, setSubjects] = useState<SubjectRow[]>([])
   const [allTasks, setAllTasks] = useState<TaskRow[]>([])
   const [loading, setLoading] = useState(false)
@@ -112,18 +123,18 @@ export function AddScheduleDialog({ open, onOpenChange, onAddedOrEdited, editing
       setDuration(editing.durationMinutes)
       setLocation(editing.location ?? '')
     } else {
-      // 新增模式重置
+      // 新增模式重置（支持从周课表空格预填星期与时间）
       setSubjectId('')
       setMode('new')
       setNewTaskTitle('')
       setNewTaskType('offline')
       setExistingTaskId('')
-      setWeekdaysArr([])
-      setStartTime('')
+      setWeekdaysArr(defaultWeekday ? [defaultWeekday] : [])
+      setStartTime(defaultStartTime ?? '')
       setDuration(45)
       setLocation('')
     }
-  }, [open, editing])
+  }, [open, editing, defaultWeekday, defaultStartTime])
 
   // 已选学科下的 tasks（给"选已有"模式用）
   const subjectTasks = allTasks.filter((t) => t.subject_id === subjectId)

@@ -2487,8 +2487,8 @@ export async function fetchSchedulesWithTasks() {
     ),
     familyId,
   )
-    .order('day_of_week', { ascending: true })
     .order('start_time', { ascending: true })
+    .order('day_of_week', { ascending: true })
   if (error) throw error
   return data ?? []
 }

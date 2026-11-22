@@ -29,9 +29,9 @@ as $$
     when coalesce(btrim(p_pattern), '') = '' then true
     else exists (
       select 1
-      from unnest(regexp_split_to_array(btrim(p_pattern), '\s*[,，、|;；]\s*')) as kw
-      where btrim(kw) <> ''
-        and coalesce(p_value, '') ilike ('%' || btrim(kw) || '%')
+      from unnest(regexp_split_to_array(btrim(p_pattern), '\s*[,，、|;；]\s*')) as kw(word)
+      where btrim(word) <> ''
+        and coalesce(p_value, '') ilike ('%' || btrim(word) || '%')
     )
   end;
 $$;
@@ -58,11 +58,17 @@ $$;
 
 drop function if exists public.apply_category_rules(uuid);
 
+-- 说明：旧实现按「账单 × 规则」逐对调用 bill_pattern_match（每次都会做正则拆词），
+-- 1.5 万条账单 × 130 条规则 ≈ 200 万对、800 万次函数调用，很容易触发语句超时。
+-- 这里改为集合式匹配：规则关键词先拆成一张小表，再与账单做一次连接，
+-- 大表之间不再有任何逐行函数调用。
 create or replace function public.apply_category_rules(p_family_id uuid)
 returns integer
 language plpgsql
 security invoker
 set search_path = public
+-- 前端经 PostgREST 调用时默认有 8s 语句超时，这里单独放宽到 60s
+set statement_timeout = '60s'
 as $$
 declare
   v_count integer := 0;
@@ -71,58 +77,174 @@ begin
     raise exception '无权操作其他家庭的账单';
   end if;
 
-  with hit as (
+  with rule_base as (
     select
-      d.id as bill_id,
+      r.id,
+      r.priority,
       r.category_id,
-      c.parent_id,
-      r.id as rule_id,
-      row_number() over (
-        partition by d.id
-        order by
-          r.priority asc,
-          case when c.parent_id is null then 0 else 1 end desc,
-          r.id
-      ) as rn
+      r.amount_min,
+      r.amount_max,
+      btrim(coalesce(r.source, '')) as source,
+      btrim(coalesce(r.direction, '')) as direction,
+      lower(coalesce(r.match_type, 'all')) in ('any', 'or', '任一', '任意', '满足任一') as match_any,
+      btrim(coalesce(r.trade_type_pattern, '')) as trade_type_pattern,
+      btrim(coalesce(r.counterparty_pattern, '')) as counterparty_pattern,
+      btrim(coalesce(r.commodity_pattern, '')) as commodity_pattern,
+      btrim(coalesce(r.pay_method_pattern, '')) as pay_method_pattern
+    from public.bill_category_rules r
+    where r.family_id = p_family_id
+      and r.enabled
+  ),
+  rule_all as (
+    select
+      rb.*,
+      (rb.trade_type_pattern = '' and rb.counterparty_pattern = ''
+       and rb.commodity_pattern = '' and rb.pay_method_pattern = '') as no_pattern,
+      (rb.trade_type_pattern = '' or rb.counterparty_pattern = ''
+       or rb.commodity_pattern = '' or rb.pay_method_pattern = '') as has_empty_pattern
+    from rule_base rb
+  ),
+  -- 每条规则的关键词拆成「规则 + 字段 + 关键词」的小表（约几百行）
+  rule_kw as (
+    select rb.id as rule_id, 'trade_type'::text as field, btrim(word) as keyword
+    from rule_all rb, unnest(regexp_split_to_array(rb.trade_type_pattern, '\s*[,，、|;；]\s*')) as kw(word)
+    where rb.trade_type_pattern <> ''
+    union all
+    select rb.id, 'counterparty', btrim(word)
+    from rule_all rb, unnest(regexp_split_to_array(rb.counterparty_pattern, '\s*[,，、|;；]\s*')) as kw(word)
+    where rb.counterparty_pattern <> ''
+    union all
+    select rb.id, 'commodity', btrim(word)
+    from rule_all rb, unnest(regexp_split_to_array(rb.commodity_pattern, '\s*[,，、|;；]\s*')) as kw(word)
+    where rb.commodity_pattern <> ''
+    union all
+    select rb.id, 'pay_method', btrim(word)
+    from rule_all rb, unnest(regexp_split_to_array(rb.pay_method_pattern, '\s*[,，、|;；]\s*')) as kw(word)
+    where rb.pay_method_pattern <> ''
+  ),
+  bill_base as (
+    select
+      d.id,
+      d.source,
+      coalesce(d.trade_type, '') as trade_type,
+      coalesce(d.counterparty, '') as counterparty,
+      coalesce(d.commodity, '') as commodity,
+      coalesce(d.pay_method, '') as pay_method,
+      coalesce(nullif(btrim(d.transaction_nature), ''), d.direction) as direction,
+      abs(coalesce(d.net_amount, 0)) as amount
     from public.bill_dwd d
-    join public.bill_category_rules r
-      on r.family_id = d.family_id
-     and r.enabled
-    join public.bill_categories c
-      on c.id = r.category_id
     where d.family_id = p_family_id
       -- 手动改过分类的账单不覆盖
-      and coalesce(lower(d.category_source), '') not in ('manual', 'user', '人工', '手动')
-      and (coalesce(btrim(r.source), '') = '' or r.source = d.source)
-      and public.bill_rule_direction_match(
-        r.direction,
-        coalesce(nullif(btrim(d.transaction_nature), ''), d.direction)
-      )
-      and (r.amount_min is null or abs(coalesce(d.net_amount, 0)) >= r.amount_min)
-      and (r.amount_max is null or abs(coalesce(d.net_amount, 0)) <= r.amount_max)
+      and lower(coalesce(d.category_source, '')) not in ('manual', 'user', '人工', '手动')
+  ),
+  -- 账单命中的关键词：只输出真正命中的组合，量级远小于「账单 × 规则」
+  kw_hit as (
+    select
+      b.id as bill_id,
+      k.rule_id,
+      bool_or(k.field = 'trade_type') as trade_type_hit,
+      bool_or(k.field = 'counterparty') as counterparty_hit,
+      bool_or(k.field = 'commodity') as commodity_hit,
+      bool_or(k.field = 'pay_method') as pay_method_hit
+    from bill_base b
+    join rule_kw k
+      on (k.field = 'trade_type'   and b.trade_type   ilike '%' || k.keyword || '%')
+      or (k.field = 'counterparty' and b.counterparty ilike '%' || k.keyword || '%')
+      or (k.field = 'commodity'    and b.commodity    ilike '%' || k.keyword || '%')
+      or (k.field = 'pay_method'   and b.pay_method   ilike '%' || k.keyword || '%')
+    group by b.id, k.rule_id
+  ),
+  -- 有命中关键词的「账单 × 规则」：直接从命中结果出发，不再枚举全部组合
+  matched_candidate as (
+    select
+      b.id as bill_id,
+      rb.id as rule_id,
+      rb.category_id,
+      rb.priority,
+      c.parent_id
+    from kw_hit kh
+    join bill_base b on b.id = kh.bill_id
+    join rule_all rb on rb.id = kh.rule_id
+    join public.bill_categories c on c.id = rb.category_id
+    where not (rb.no_pattern or (rb.match_any and rb.has_empty_pattern))
+      and (rb.source = '' or rb.source = b.source)
+      and (rb.amount_min is null or b.amount >= rb.amount_min)
+      and (rb.amount_max is null or b.amount <= rb.amount_max)
       and (
-        case
-          -- 没有任何关键词条件：视为只受来源 / 方向 / 金额约束
-          when coalesce(btrim(r.trade_type_pattern), '') = ''
-           and coalesce(btrim(r.counterparty_pattern), '') = ''
-           and coalesce(btrim(r.commodity_pattern), '') = ''
-           and coalesce(btrim(r.pay_method_pattern), '') = '' then true
-          when lower(coalesce(r.match_type, 'all')) in ('any', 'or', '任一', '任意', '满足任一') then
-            public.bill_pattern_match(d.trade_type, r.trade_type_pattern)
-            or public.bill_pattern_match(d.counterparty, r.counterparty_pattern)
-            or public.bill_pattern_match(d.commodity, r.commodity_pattern)
-            or public.bill_pattern_match(d.pay_method, r.pay_method_pattern)
-          else
-            public.bill_pattern_match(d.trade_type, r.trade_type_pattern)
-            and public.bill_pattern_match(d.counterparty, r.counterparty_pattern)
-            and public.bill_pattern_match(d.commodity, r.commodity_pattern)
-            and public.bill_pattern_match(d.pay_method, r.pay_method_pattern)
-        end
+        rb.direction = ''
+        or (
+          coalesce(b.direction, '') not like '%不计%'
+          and case
+            when lower(rb.direction) in ('expense', 'out', 'debit', '支出', '支') then
+              coalesce(b.direction, '') like '%支%'
+              or lower(coalesce(b.direction, '')) in ('expense', 'out', 'debit', 'payment')
+            when lower(rb.direction) in ('income', 'in', 'credit', '收入', '收') then
+              coalesce(b.direction, '') like '%收%'
+              or lower(coalesce(b.direction, '')) in ('income', 'in', 'credit', 'refund')
+            else true
+          end
+        )
       )
+      and (
+        rb.match_any
+        or (
+          (rb.trade_type_pattern = '' or kh.trade_type_hit)
+          and (rb.counterparty_pattern = '' or kh.counterparty_hit)
+          and (rb.commodity_pattern = '' or kh.commodity_hit)
+          and (rb.pay_method_pattern = '' or kh.pay_method_hit)
+        )
+      )
+  ),
+  -- 没有有效关键词约束的规则（全部为空，或 any 模式下有空字段）：只按来源 / 方向 / 金额匹配
+  plain_candidate as (
+    select
+      b.id as bill_id,
+      rb.id as rule_id,
+      rb.category_id,
+      rb.priority,
+      c.parent_id
+    from bill_base b
+    join rule_all rb
+      on (rb.no_pattern or (rb.match_any and rb.has_empty_pattern))
+     and (rb.source = '' or rb.source = b.source)
+     and (rb.amount_min is null or b.amount >= rb.amount_min)
+     and (rb.amount_max is null or b.amount <= rb.amount_max)
+     and (
+       rb.direction = ''
+       or (
+         coalesce(b.direction, '') not like '%不计%'
+         and case
+           when lower(rb.direction) in ('expense', 'out', 'debit', '支出', '支') then
+             coalesce(b.direction, '') like '%支%'
+             or lower(coalesce(b.direction, '')) in ('expense', 'out', 'debit', 'payment')
+           when lower(rb.direction) in ('income', 'in', 'credit', '收入', '收') then
+             coalesce(b.direction, '') like '%收%'
+             or lower(coalesce(b.direction, '')) in ('income', 'in', 'credit', 'refund')
+           else true
+         end
+       )
+     )
+    join public.bill_categories c on c.id = rb.category_id
+  ),
+  candidate as (
+    select * from matched_candidate
+    union all
+    select * from plain_candidate
   ),
   picked as (
     select bill_id, category_id, parent_id, rule_id
-    from hit
+    from (
+      select
+        bill_id, category_id, parent_id, rule_id,
+        row_number() over (
+          partition by bill_id
+          order by
+            priority asc,
+            case when parent_id is null then 0 else 1 end desc,
+            rule_id
+        ) as rn
+      from candidate
+    ) ranked
     where rn = 1
   ),
   changed as (
