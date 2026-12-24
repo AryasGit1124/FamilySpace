@@ -170,7 +170,27 @@ export type ScheduleRow = {
   start_time: string // "14:30:00"
   duration_minutes: number
   location: string | null
+  /** 开课日期（YYYY-MM-DD），为空视为长期有效 */
+  start_date?: string | null
+  /** 结课日期（YYYY-MM-DD），为空视为长期有效 */
+  end_date?: string | null
   tasks: ScheduleTaskRow | null
+}
+
+/**
+ * 判断某条课表在指定日期（YYYY-MM-DD）是否生效：
+ * start_date 为空或 <= 当天，且 end_date 为空或 >= 当天。
+ * 历史数据没有 start_date，按「长期有效」处理。
+ */
+export function isScheduleActiveOn(
+  row: { start_date?: string | null; end_date?: string | null },
+  dateKey: string,
+): boolean {
+  const start = row.start_date ? String(row.start_date).slice(0, 10) : null
+  const end = row.end_date ? String(row.end_date).slice(0, 10) : null
+  if (start && start > dateKey) return false
+  if (end && end < dateKey) return false
+  return true
 }
 
 export type ScheduleTaskRow = {
@@ -214,6 +234,8 @@ export function adaptSchedules(rows: ScheduleRow[]): ScheduleEntry[] {
         weekday: row.day_of_week,
         startTime: start,
         endTime: end,
+        startDate: row.start_date ?? null,
+        endDate: row.end_date ?? null,
       } satisfies ScheduleEntry
     })
     .filter((r): r is ScheduleEntry => r !== null)

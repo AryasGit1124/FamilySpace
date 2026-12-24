@@ -8,6 +8,7 @@ import {
   adaptSchedules,
   adaptSubjectsFromTemplates,
   adaptWeeklyTemplatesToTasks,
+  isScheduleActiveOn,
 } from '@/lib/supabase-adapter'
 import type { ScheduleRow, WeeklyTemplateRow } from '@/lib/supabase-adapter'
 import type { CheckInTask, ScheduleEntry, Subject, Weekday } from '@/lib/mock-data'
@@ -66,9 +67,10 @@ export default async function TodayPage() {
   const coursesByDay = {} as Record<Weekday, ScheduleEntry[]>
 
   for (const { value: day } of weekdays) {
-    const dayTemplates = templatesByDay[day] ?? []
-    const daySchedules = schedulesByDay[day] ?? []
     const dateKey = weekDates[day]
+    const dayTemplates = templatesByDay[day] ?? []
+    // 过滤掉尚未开课 / 已结课的课表，避免放假期间首页仍显示线下课程
+    const daySchedules = (schedulesByDay[day] ?? []).filter((r) => isScheduleActiveOn(r, dateKey))
     const dayCheckinMap = checkinMapByDate[dateKey] ?? {}
     tasksByDay[day] = adaptWeeklyTemplatesToTasks(dayTemplates, dayCheckinMap)
     coursesByDay[day] = adaptSchedules(daySchedules)
@@ -218,6 +220,8 @@ async function fetchAllSchedules(): Promise<ScheduleRow[]> {
         start_time,
         duration_minutes,
         location,
+        start_date,
+        end_date,
         tasks (
           id,
           title,

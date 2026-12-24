@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { todayStr } from '@/lib/dates'
 import { weekdays, type Weekday } from '@/lib/mock-data'
 import { deleteSchedule, fetchSubjects, fetchTasksWithSubjects, insertSchedule, insertTask, updateSchedule, updateTask } from '@/lib/supabase-queries'
 import { cn } from '@/lib/utils'
@@ -28,6 +29,10 @@ export type ScheduleEditData = {
   startTime: string // "HH:MM"
   durationMinutes: number
   location: string | null
+  /** 开课日期 YYYY-MM-DD */
+  startDate?: string | null
+  /** 结课日期 YYYY-MM-DD，空表示长期 */
+  endDate?: string | null
   // task 字段（可选，用于回填编辑 mode='new' 时的新建内容）
   taskTitle?: string
   taskType?: 'online' | 'offline'
@@ -70,6 +75,8 @@ export function AddScheduleDialog({
   const [startTime, setStartTime] = useState('') // "14:30"
   const [duration, setDuration] = useState(45)
   const [location, setLocation] = useState('')
+  const [startDate, setStartDate] = useState('') // YYYY-MM-DD
+  const [endDate, setEndDate] = useState('') // YYYY-MM-DD，空表示长期
   const [submitting, setSubmitting] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
@@ -122,6 +129,8 @@ export function AddScheduleDialog({
       setStartTime(editing.startTime)
       setDuration(editing.durationMinutes)
       setLocation(editing.location ?? '')
+      setStartDate(editing.startDate ?? '')
+      setEndDate(editing.endDate ?? '')
     } else {
       // 新增模式重置（支持从周课表空格预填星期与时间）
       setSubjectId('')
@@ -133,6 +142,8 @@ export function AddScheduleDialog({
       setStartTime(defaultStartTime ?? '')
       setDuration(45)
       setLocation('')
+      setStartDate(todayStr())
+      setEndDate('')
     }
   }, [open, editing, defaultWeekday, defaultStartTime])
 
@@ -152,11 +163,15 @@ export function AddScheduleDialog({
     }
   }
 
+  const dateInvalid = !!startDate && !!endDate && endDate < startDate
+
   const valid = (() => {
     if (!subjectId) return false
     if (weekdaysArr.length === 0) return false
     if (!startTime) return false
     if (duration <= 0) return false
+    if (!startDate) return false
+    if (dateInvalid) return false
     if (mode === 'new' && !newTaskTitle.trim()) return false
     if (mode === 'existing' && !existingTaskId) return false
     return true
@@ -165,6 +180,14 @@ export function AddScheduleDialog({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
     if (!valid || submitting) return
+    if (!startDate) {
+      setErrorMsg('请选择开课日期')
+      return
+    }
+    if (dateInvalid) {
+      setErrorMsg('结课日期不能早于开课日期')
+      return
+    }
     setSubmitting(true)
     setErrorMsg(null)
     try {
@@ -210,6 +233,8 @@ export function AddScheduleDialog({
             duration_minutes: duration,
             location: location.trim() || null,
             subject_id: subjectIdForSchedule,
+            start_date: startDate || null,
+            end_date: endDate || null,
           })
         } else {
           // 删旧的 + 插新的
@@ -224,6 +249,8 @@ export function AddScheduleDialog({
               start_time: startTime,
               duration_minutes: duration,
               location: location.trim() || null,
+              start_date: startDate || null,
+              end_date: endDate || null,
             })
           }
         }
@@ -237,6 +264,8 @@ export function AddScheduleDialog({
             start_time: startTime,
             duration_minutes: duration,
             location: location.trim() || null,
+            start_date: startDate || null,
+            end_date: endDate || null,
           })
         }
       }
@@ -421,6 +450,32 @@ export function AddScheduleDialog({
                   />
                 </div>
               </div>
+
+              {/* 开课 / 结课日期 */}
+              <div className="grid grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="s-start-date">开课日期</Label>
+                  <Input
+                    id="s-start-date"
+                    type="date"
+                    value={startDate}
+                    onChange={(e) => setStartDate(e.target.value)}
+                  />
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="s-end-date">结课日期（可选）</Label>
+                  <Input
+                    id="s-end-date"
+                    type="date"
+                    value={endDate}
+                    min={startDate || undefined}
+                    onChange={(e) => setEndDate(e.target.value)}
+                  />
+                </div>
+              </div>
+              {dateInvalid && (
+                <p className="-mt-2 text-xs text-destructive">结课日期不能早于开课日期</p>
+              )}
 
               {/* 地点 */}
               <div className="flex flex-col gap-1.5">

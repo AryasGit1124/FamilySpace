@@ -42,6 +42,10 @@ export type ScheduleEntry = {
   weekday: Weekday
   startTime: string
   endTime: string
+  /** 开课日期（YYYY-MM-DD），为空视为长期有效 */
+  startDate?: string | null
+  /** 结课日期（YYYY-MM-DD），为空视为长期有效 */
+  endDate?: string | null
 }
 
 export const weekdays: { value: Weekday; label: string; short: string }[] = [

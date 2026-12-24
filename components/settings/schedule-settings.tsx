@@ -17,6 +17,8 @@ type SchedulePick = {
   start_time: string // "HH:MM:SS"
   duration_minutes: number
   location: string | null
+  start_date: string | null
+  end_date: string | null
   task: {
     id: string
     title: string
@@ -55,6 +57,8 @@ export function ScheduleSettings() {
           start_time: r.start_time,
           duration_minutes: r.duration_minutes,
           location: r.location,
+          start_date: r.start_date ?? null,
+          end_date: r.end_date ?? null,
           task: r.tasks
             ? {
                 id: r.tasks.id,
@@ -100,6 +104,8 @@ export function ScheduleSettings() {
       startTime: start,
       durationMinutes: row.duration_minutes,
       location: row.location,
+      startDate: row.start_date,
+      endDate: row.end_date,
       subjectId: task.subject?.id,
       taskTitle: task.title, // 编辑回填：课程名称、线上线下、学科、周几、时间、地点均可修改
       taskType: task.type === 'online' ? 'online' : 'offline',

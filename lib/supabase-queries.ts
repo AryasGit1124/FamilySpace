@@ -2480,6 +2480,7 @@ export async function fetchSchedulesWithTasks() {
     supabase.from('schedules').select(
       `
         id, subject_id, task_id, day_of_week, start_time, duration_minutes, location,
+        start_date, end_date,
         tasks ( id, title, type,
           subjects ( id, name, color )
         )
@@ -2500,6 +2501,8 @@ export async function insertSchedule(params: {
   start_time: string // "HH:MM"
   duration_minutes: number
   location: string | null
+  start_date: string | null // "YYYY-MM-DD"
+  end_date: string | null // "YYYY-MM-DD"，null 表示长期
 }) {
   const supabase = await requireSupabase()
   const familyId = await resolveFamilyId()
@@ -2515,6 +2518,8 @@ export async function insertSchedule(params: {
       start_time: startFull,
       duration_minutes: params.duration_minutes,
       location: params.location ?? null,
+      start_date: params.start_date || null,
+      end_date: params.end_date || null,
       ...familyPatch(familyId),
     })
     .select('id')
@@ -2537,6 +2542,8 @@ export async function updateSchedule(
     duration_minutes?: number
     location?: string | null
     subject_id?: string | null
+    start_date?: string | null
+    end_date?: string | null
   },
 ) {
   const supabase = await requireSupabase()
@@ -2553,6 +2560,8 @@ export async function updateSchedule(
       duration_minutes: params.duration_minutes,
       location: params.location,
       subject_id: params.subject_id,
+      start_date: params.start_date,
+      end_date: params.end_date,
     })
     .eq('id', id)
     .select()
