@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from 'next/server'
-import { createServerClient } from '@supabase/ssr'
+import { createServerClient, type CookieOptions } from '@supabase/ssr'
 
 /** 从 base64 / base64url 解出 UTF-8 字符串（middleware 跑在 Edge，没有 Buffer） */
 function decodeBase64(input: string): string {
@@ -70,43 +70,62 @@ function readTokenState(request: NextRequest): TokenState {
  *   - token 已过期 / 临期 / 解析失败 → 才调用 getUser 续期
  */
 export async function middleware(request: NextRequest) {
-  let response = NextResponse.next({ request })
+  // 兜底响应：任何异常都必须放行，绝不能让整站变成 500/520
+  const passThrough = NextResponse.next({ request })
 
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL
-  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
-  if (!url || !key) return response
-
-  const token = readTokenState(request)
-  if (!token.hasToken) return response
-  // 留 60 秒余量，避免请求还没到 Supabase 就过期
-  if (token.expiresAt !== null && token.expiresAt - Date.now() > 60_000) return response
-
-  const supabase = createServerClient(url, key, {
-    cookies: {
-      getAll() {
-        return request.cookies.getAll()
-      },
-      setAll(cookiesToSet) {
-        for (const { name, value } of cookiesToSet) {
-          request.cookies.set(name, value)
-        }
-        response = NextResponse.next({ request })
-        for (const { name, value, options } of cookiesToSet) {
-          response.cookies.set(name, value, options)
-        }
-      },
-    },
-  })
-
-  // 只有 token 过期 / 临期时才联网续期。
-  // 网络异常（如手机访问时 Supabase 暂时不可达）只跳过续期，绝不能让整页挂起/报错。
   try {
-    await supabase.auth.getUser()
-  } catch (err) {
-    console.warn('[middleware] 刷新登录态失败，跳过本次续期:', err)
-  }
+    const url = process.env.NEXT_PUBLIC_SUPABASE_URL
+    const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+    if (!url || !key) return passThrough
 
-  return response
+    const token = readTokenState(request)
+    if (!token.hasToken) return passThrough
+    // 解析不出 exp 的脏 cookie 直接放行，不做无谓的远端请求
+    if (token.expiresAt === null) return passThrough
+    // 留 60 秒余量，避免请求还没到 Supabase 就过期
+    if (token.expiresAt - Date.now() > 60_000) return passThrough
+
+    // 先收集需要写回的 cookie，等续期结束再一次性创建响应。
+    // 不能在 await 期间替换 response 对象：部分 Edge 平台（如 EdgeOne）会因此返回非法响应，
+    // 上层 CDN 表现为 520。
+    const pending: { name: string; value: string; options?: CookieOptions }[] = []
+
+    const supabase = createServerClient(url, key, {
+      cookies: {
+        getAll() {
+          return request.cookies.getAll()
+        },
+        setAll(cookiesToSet) {
+          for (const { name, value, options } of cookiesToSet) {
+            pending.push({ name, value, options })
+          }
+        },
+      },
+    })
+
+    // 只有 token 过期 / 临期时才联网续期。
+    // 网络异常（如手机访问时 Supabase 暂时不可达）只跳过续期，绝不能让整页挂起/报错。
+    try {
+      await supabase.auth.getUser()
+    } catch (err) {
+      console.warn(
+        '[middleware] 刷新登录态失败，跳过本次续期:',
+        err instanceof Error ? err.message : 'unknown',
+      )
+    }
+
+    if (pending.length === 0) return passThrough
+
+    // 让同一请求内的 Server Component 读到新 cookie
+    for (const { name, value } of pending) request.cookies.set(name, value)
+
+    const response = NextResponse.next({ request })
+    for (const { name, value, options } of pending) response.cookies.set(name, value, options)
+    return response
+  } catch (err) {
+    console.warn('[middleware] 中间件异常，直接放行:', err instanceof Error ? err.message : 'unknown')
+    return passThrough
+  }
 }
 
 export const config = {
