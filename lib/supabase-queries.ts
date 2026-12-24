@@ -8,6 +8,7 @@ import { resolveTaskName } from '@/lib/task-names'
 import { baseStarsForCheckin, STREAK_BONUS_STARS } from '@/lib/star-rules'
 import { type BillSource, type OdsBill, type StatBill } from '@/lib/bills'
 import type { Weekday } from '@/lib/mock-data'
+import type { ScheduleRow } from '@/lib/supabase-adapter'
 
 /**
  * 给查询加上 family_id 过滤；还没有家庭（未登录 / 刚进登录页）时不加过滤。
@@ -2570,7 +2571,7 @@ export async function deleteWeeklyTemplate(id: string) {
 // schedules
 // ──────────────────────────────────────────────────────────────────────────────
 
-export async function fetchSchedulesWithTasks() {
+export async function fetchSchedulesWithTasks(): Promise<ScheduleRow[]> {
   const supabase = await requireSupabase()
   const familyId = await resolveFamilyId()
   const { data, error } = await scoped(
@@ -2588,7 +2589,7 @@ export async function fetchSchedulesWithTasks() {
     .order('start_time', { ascending: true })
     .order('day_of_week', { ascending: true })
   if (error) throw error
-  return data ?? []
+  return (data ?? []) as unknown as ScheduleRow[]
 }
 
 export async function insertSchedule(params: {

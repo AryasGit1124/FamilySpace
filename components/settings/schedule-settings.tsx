@@ -63,7 +63,7 @@ export function ScheduleSettings() {
             ? {
                 id: r.tasks.id,
                 title: r.tasks.title,
-                type: r.tasks.type,
+                type: r.tasks.type ?? null,
                 subject: r.tasks.subjects
                   ? { id: r.tasks.subjects.id, name: r.tasks.subjects.name, color: r.tasks.subjects.color ?? null }
                   : null,

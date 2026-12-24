@@ -197,7 +197,7 @@ export type ScheduleTaskRow = {
   id: string
   title: string
   type?: TaskMode | null
-  subjects: { id: SubjectId } | null
+  subjects: { id: SubjectId; name: string; color?: string | null } | null
 }
 
 /** 把 "14:30:00" 截成 "14:30" */

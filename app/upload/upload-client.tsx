@@ -15,12 +15,12 @@ import {
 } from '@/app/components/MediaUploader'
 import { fetchMediaList, fetchSchedulesWithTasks, insertMedia, type MediaRow } from '@/lib/supabase-queries'
 import { errMsg } from '@/lib/media-upload'
-import { todayDateKey } from '@/lib/supabase-adapter'
+import { isScheduleActiveOn, todayDateKey } from '@/lib/supabase-adapter'
 import { getTodayWeekday, weekdays } from '@/lib/mock-data'
 import { supabase } from '@/lib/supabase'
 
 type CourseOption = { id: string; name: string }
-type OfflineOption = { value: string; day: number }
+type OfflineOption = { value: string; day: number; startDate: string | null; endDate: string | null }
 
 /** "19:20:00" → "19:20" */
 function timeOnly(hhmmss: string) {
@@ -86,20 +86,25 @@ export default function UploadPage() {
         const rows = await fetchSchedulesWithTasks()
         if (cancelled) return
 
-        // 课程：按 task_id 去重
+        // 课程：只保留当前日期有效的课（已开课且未结课），按 task_id 去重
+        const today = todayDateKey()
         const seen = new Map<string, string>()
         for (const r of rows) {
-          if (r.tasks && !seen.has(r.tasks.id)) seen.set(r.tasks.id, r.tasks.title)
+          if (!r.tasks || seen.has(r.tasks.id)) continue
+          if (!isScheduleActiveOn(r, today)) continue
+          seen.set(r.tasks.id, r.tasks.title)
         }
         const courseList = [...seen.entries()].map(([id, name]) => ({ id, name }))
         setCourses(courseList)
         // 今日页跳入时优先选 URL 指定的课程，否则保持现状/选第一门
         setCourseId((prev) => {
-          if (prev) return prev
+          if (prev && courseList.some((c) => c.id === prev)) return prev
           if (preCourseId && courseList.some((c) => c.id === preCourseId)) return preCourseId
           return courseList[0]?.id || ''
         })
-        if (courseList.length === 0) setCoursesError('课表里还没有课程，请先去设置页的课表设置添加')
+        if (courseList.length === 0) {
+          setCoursesError('当前没有正在开课的课程，请先去设置页的课表设置检查开课 / 结课日期')
+        }
 
         // 线下课：具体到某天某个时间点的线下课程（先全部存下，再按关联日期筛选）
         const offline = rows
@@ -111,6 +116,8 @@ export default function UploadPage() {
             const loc = r.location ? ` · ${r.location}` : ''
             return {
               day: r.day_of_week,
+              startDate: r.start_date ?? null,
+              endDate: r.end_date ?? null,
               value: `${dayLabel} ${time} ${r.tasks!.title}${loc}`,
             }
           })
@@ -125,11 +132,15 @@ export default function UploadPage() {
     }
   }, [preCourseId])
 
-  // 按关联日期筛选当天（周几）的线下课
+  // 按关联日期筛选当天（周几）且处于有效期内的线下课
   const offlineOptions = useMemo(() => {
     if (!mediaDate) return []
     const weekday = getTodayWeekday(new Date(`${mediaDate}T00:00:00`))
-    return offlineRows.filter((o) => o.day === weekday)
+    return offlineRows.filter(
+      (o) =>
+        o.day === weekday &&
+        isScheduleActiveOn({ start_date: o.startDate, end_date: o.endDate }, mediaDate),
+    )
   }, [mediaDate, offlineRows])
 
   // 换了日期后，原来选的线下课不属于当天就清空，避免存进错误关联
@@ -177,7 +188,7 @@ export default function UploadPage() {
     if (saving) return
 
     if (!courseId) {
-      setFeedback({ type: 'error', text: '请先选择课程（课表里暂无课程时，请先去课表设置添加）' })
+      setFeedback({ type: 'error', text: '请先选择课程（当前没有开课中的课程时，请先去课表设置检查有效期）' })
       return
     }
     const textContent = note.trim()
