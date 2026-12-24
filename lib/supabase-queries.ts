@@ -916,10 +916,14 @@ export type StatFilterParams = {
   year: string | null
   /** 'all' 或不传表示全年 */
   month?: string
+  /** 具体某天 YYYY-MM-DD，传了它则忽略 month，只查这一天 */
+  date?: string | null
   categoryIds?: string[] | null
   /** 下钻选中的分类 id（一级分类会展开其全部二级分类） */
   categoryId?: string | null
   creator?: string
+  /** 只看收入 / 支出 */
+  nature?: 'income' | 'expense' | null
   minAmount?: number | null
   maxAmount?: number | null
   excludeZero?: boolean
@@ -971,6 +975,81 @@ export async function fetchMonthlySummary(
     total_expense: Number(row.total_expense),
     total_income: Number(row.total_income),
   }))
+}
+
+/**
+ * 按二级分类聚合日 / 月金额。
+ *
+ * get_bill_stats 只按 bill_ods.category_id（一级）过滤，二级分类的 id 匹配不到任何行，
+ * 所以二级筛选改用明细表分页拉取后在本地汇总，与日明细列表同源，口径天然一致。
+ */
+export async function fetchSubcategoryBucketStats(params: {
+  year: string
+  /** 传了就是月视图（按日分桶），不传是年视图（按月分桶） */
+  month?: number | null
+  subCategoryId: string
+  creator?: string
+  granularity: 'day' | 'month'
+}): Promise<StatBucketRow[]> {
+  const pageSize = 500
+  const sums = new Map<string, { expense: number; income: number }>()
+
+  for (let offset = 0; offset < 20_000; offset += pageSize) {
+    const rows = await fetchStatBillsPage({
+      year: params.year,
+      month: params.month ? String(params.month) : 'all',
+      categoryId: params.subCategoryId,
+      creator: params.creator,
+      offset,
+      limit: pageSize,
+    })
+    for (const bill of rows) {
+      const tradeTime = bill.trade_time ?? ''
+      const bucket =
+        params.granularity === 'day' ? tradeTime.slice(0, 10) : tradeTime.slice(0, 7)
+      if (bucket.length < 7) continue
+      const entry = sums.get(bucket) ?? { expense: 0, income: 0 }
+      const amount = Number(bill.net_amount ?? 0)
+      if ((bill.transaction_nature ?? 'expense') === 'income') entry.income += amount
+      else entry.expense += amount
+      sums.set(bucket, entry)
+    }
+    if (rows.length < pageSize) break
+  }
+
+  return [...sums.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([bucket, value]) => ({
+      bucket,
+      total_expense: value.expense,
+      total_income: value.income,
+    }))
+}
+
+/**
+ * 单条明细的原始数据：bill_dwd.raw_data（jsonb，导入时整行原样写入）。
+ * 列表不加载它，点开弹窗时再按 id 取，避免列表和统计分页被大字段拖慢。
+ */
+export async function fetchBillRawData(billId: string): Promise<Record<string, string> | null> {
+  const supabase = await requireSupabase()
+  const familyId = await resolveFamilyId()
+  const { data, error } = await scoped(
+    supabase.from('bill_dwd').select('raw_data'),
+    familyId,
+  )
+    .eq('id', billId)
+    .maybeSingle()
+  if (error) throw error
+
+  const raw = (data as { raw_data?: Record<string, unknown> | null } | null)?.raw_data
+  if (!raw) return null
+
+  const entries: Record<string, string> = {}
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === null || value === undefined || value === '') continue
+    entries[key] = typeof value === 'string' ? value : JSON.stringify(value)
+  }
+  return Object.keys(entries).length > 0 ? entries : null
 }
 
 /** 统计页支出分类聚合（饼图）：get_bill_category_summary 按月/年过滤 */
@@ -1115,7 +1194,15 @@ export async function fetchStatBillsPage(
     familyId,
   )
 
-  if (params.year) {
+  if (params.date) {
+    const start = `${params.date}T00:00:00`
+    const next = new Date(`${params.date}T00:00:00`)
+    next.setDate(next.getDate() + 1)
+    const end = `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}-${String(
+      next.getDate(),
+    ).padStart(2, '0')}T00:00:00`
+    query = query.gte('trade_time', start).lt('trade_time', end)
+  } else if (params.year) {
     const { start, end } = monthBounds(params.year, params.month)
     query = query.gte('trade_time', start).lt('trade_time', end)
   }
@@ -1123,6 +1210,7 @@ export async function fetchStatBillsPage(
   const categoryFilter = await buildStatCategoryFilter(params)
   if (categoryFilter) query = query.or(categoryFilter)
   if (params.creator) query = query.eq('creator_name', params.creator)
+  if (params.nature) query = query.eq('transaction_nature', params.nature)
   if (params.excludeZero) query = query.neq('net_amount', 0)
   if (typeof params.minAmount === 'number') query = query.gte('net_amount', params.minAmount)
   if (typeof params.maxAmount === 'number') query = query.lte('net_amount', params.maxAmount)
@@ -1169,12 +1257,21 @@ export async function fetchStatBillsTotals(
     supabase.from('bill_dwd').select('transaction_nature, net_amount.sum()'),
     familyId,
   )
-  if (params.year) {
+  if (params.date) {
+    const start = `${params.date}T00:00:00`
+    const next = new Date(`${params.date}T00:00:00`)
+    next.setDate(next.getDate() + 1)
+    const end = `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}-${String(
+      next.getDate(),
+    ).padStart(2, '0')}T00:00:00`
+    query = query.gte('trade_time', start).lt('trade_time', end)
+  } else if (params.year) {
     const { start, end } = monthBounds(params.year, params.month)
     query = query.gte('trade_time', start).lt('trade_time', end)
   }
   if (categoryFilter) query = query.or(categoryFilter)
   if (params.creator) query = query.eq('creator_name', params.creator)
+  if (params.nature) query = query.eq('transaction_nature', params.nature)
   if (params.excludeZero) query = query.neq('net_amount', 0)
   if (typeof params.minAmount === 'number') query = query.gte('net_amount', params.minAmount)
   if (typeof params.maxAmount === 'number') query = query.lte('net_amount', params.maxAmount)
