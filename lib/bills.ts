@@ -562,6 +562,16 @@ export function describeBillError(err: unknown): string {
 /** 账单表还没建 / PostgREST 还没刷新 schema：提示用户去执行建表 SQL */
 export function isMissingBillTable(err: unknown): boolean {
   const text = describeBillError(err).toLowerCase()
+  // 函数不存在 / 参数对不上（42883、PGRST202）不是表缺失。
+  // 这两种错误也带 "does not exist" 或 "schema cache"，不排除会误导成「请执行建表脚本」。
+  if (
+    text.includes('pgrst202') ||
+    text.includes('42883') ||
+    text.includes('could not find the function') ||
+    text.includes('function public.')
+  ) {
+    return false
+  }
   return (
     text.includes('schema cache') ||
     text.includes('does not exist') ||

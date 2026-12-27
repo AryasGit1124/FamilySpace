@@ -169,6 +169,18 @@ classified as (
         and n.direction = '不计收支'
         and coalesce(n.pay_method, '') not ilike '%亲情卡%'
         then 'REMOVE'
+      -- 账户之间自己转钱（网商银行 / 余额宝 / 余利宝）：
+      -- 「转出到网商银行」这类行会被支付宝标成「支出」而不是「不计收支」，
+      -- 上一条兜底拦不住，所以单独按对手方 / 商品说明判断。
+      -- 只看 counterparty / commodity，不看 match_text：pay_method 里出现
+      -- 「网商银行储蓄卡」是真实消费的付款方式，用 match_text 会误删正常支出。
+      when n.source = 'alipay'
+        and coalesce(n.pay_method, '') not ilike '%亲情卡%'
+        and (
+          n.counterparty ilike '%网商银行%' or n.commodity ilike '%网商银行%'
+          or n.counterparty ilike '%余额宝%' or n.commodity ilike '%余额宝%'
+          or n.counterparty ilike '%余利宝%' or n.commodity ilike '%余利宝%'
+        ) then 'REMOVE'
       when n.source = 'wechat' and n.trade_type = '转账' and n.direction = '支出'
         and (
           coalesce(n.status, '') ilike '%对方已退还%'
@@ -210,6 +222,13 @@ classified as (
         and n.direction = '不计收支'
         and coalesce(n.pay_method, '') not ilike '%亲情卡%'
         then 'CASH_TRANSFER'
+      when n.source = 'alipay'
+        and coalesce(n.pay_method, '') not ilike '%亲情卡%'
+        and (
+          n.counterparty ilike '%网商银行%' or n.commodity ilike '%网商银行%'
+          or n.counterparty ilike '%余额宝%' or n.commodity ilike '%余额宝%'
+          or n.counterparty ilike '%余利宝%' or n.commodity ilike '%余利宝%'
+        ) then 'CASH_TRANSFER'
       when n.source = 'wechat' and n.trade_type = '转账' and n.direction = '支出'
         and (
           coalesce(n.status, '') ilike '%对方已退还%'

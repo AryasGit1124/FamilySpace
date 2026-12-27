@@ -1,7 +1,7 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ChevronLeft, ChevronRight, Loader2 } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Loader2 } from 'lucide-react'
 import { PageHeader } from '@/components/page-header'
 import {
   Dialog,
@@ -89,6 +89,87 @@ function FilterSelect({
   )
 }
 
+/** 登记人多选：点击展开浮层勾选，空选 = 全部 */
+function CreatorPicker({
+  options,
+  value,
+  onChange,
+}: {
+  options: string[]
+  value: string[]
+  onChange: (next: string[]) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const boxRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (event: MouseEvent) => {
+      if (boxRef.current && !boxRef.current.contains(event.target as Node)) setOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    return () => document.removeEventListener('mousedown', onPointerDown)
+  }, [open])
+
+  const label =
+    value.length === 0 ? '全部登记人' : value.length === 1 ? value[0] : `登记人 ${value.length} 人`
+
+  const toggle = (name: string) =>
+    onChange(value.includes(name) ? value.filter((item) => item !== name) : [...value, name])
+
+  return (
+    <div ref={boxRef} className="relative">
+      <button
+        type="button"
+        aria-label="登记人"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+        className="flex h-9 w-full items-center justify-between gap-1 rounded-lg border bg-card px-2 text-xs font-medium text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+      >
+        <span className="truncate">{label}</span>
+        <ChevronDown
+          className={cn('h-3 w-3 shrink-0 transition-transform', open && 'rotate-180')}
+        />
+      </button>
+      {open && (
+        <div className="absolute left-0 right-0 z-40 mt-1 max-h-64 overflow-y-auto rounded-lg border bg-card p-1 shadow-lg">
+          <button
+            type="button"
+            onClick={() => onChange([])}
+            className={cn(
+              'flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs',
+              value.length === 0 ? 'bg-muted font-semibold' : 'text-muted-foreground',
+            )}
+          >
+            全部登记人
+            {value.length === 0 && <Check className="h-3 w-3" />}
+          </button>
+          {options.map((name) => {
+            const checked = value.includes(name)
+            return (
+              <button
+                key={name}
+                type="button"
+                onClick={() => toggle(name)}
+                className={cn(
+                  'flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs',
+                  checked ? 'bg-muted font-semibold' : '',
+                )}
+              >
+                <span className="truncate">{name}</span>
+                {checked && <Check className="h-3 w-3 shrink-0" />}
+              </button>
+            )
+          })}
+          {options.length === 0 && (
+            <p className="px-2 py-1.5 text-xs text-muted-foreground">暂无登记人</p>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function StatsClient() {
   const today = useMemo(() => {
     const now = new Date()
@@ -104,7 +185,8 @@ export function StatsClient() {
   const [categories, setCategories] = useState<BillCategory[]>([])
   const [creators, setCreators] = useState<string[]>([])
   const [year, setYear] = useState(today.year)
-  const [creator, setCreator] = useState('')
+  /** 选中的登记人（多选，空数组 = 全部） */
+  const [pickedCreators, setPickedCreators] = useState<string[]>([])
   const [direction, setDirection] = useState<Direction>('expense')
 
   const [view, setView] = useState<View>('calendar')
@@ -206,7 +288,7 @@ export function StatsClient() {
               year,
               month,
               subCategoryId,
-              creator,
+              creators: pickedCreators,
               granularity: month ? 'day' : 'month',
             })
           : await fetchMonthlySummary({
@@ -214,7 +296,7 @@ export function StatsClient() {
               month: month ? String(month) : 'all',
               granularity: month ? 'day' : 'month',
               categoryIds: categoryId ? [...categorySubtreeIds(categories, categoryId)] : null,
-              creator,
+              creators: pickedCreators,
             })
         if (!active) return
         setBuckets(nextRows)
@@ -233,7 +315,7 @@ export function StatsClient() {
     return () => {
       active = false
     }
-  }, [view, year, month, categoryId, subCategoryId, creator, categories])
+  }, [view, year, month, categoryId, subCategoryId, pickedCreators, categories])
 
   // 分类视图聚合
   useEffect(() => {
@@ -246,7 +328,7 @@ export function StatsClient() {
         const nextRows = await fetchCategoryBreakdown({
           year,
           month: catMonth,
-          creator,
+          creators: pickedCreators,
           topId: catTopId,
           minAmount: catMinAmount ? Number(catMinAmount) : null,
         })
@@ -267,7 +349,7 @@ export function StatsClient() {
     return () => {
       active = false
     }
-  }, [view, year, catMonth, catMinAmount, creator, catTopId, catSubId])
+  }, [view, year, catMonth, catMinAmount, pickedCreators, catTopId, catSubId])
 
   // 明细列表的目标：日历的某一天，或分类视图的某个二级分类
   const detailTarget = useMemo(() => {
@@ -317,7 +399,7 @@ export function StatsClient() {
                   includeUncategorized: detailTarget.includeUncategorized,
                 }
               : { month: catMonth, exactSubId: detailTarget.id }),
-          creator,
+          creators: pickedCreators,
           nature: direction,
           // 分类视图的金额下限筛选同样作用在明细上，保证和上方分类合计同口径
           minAmount:
@@ -344,7 +426,7 @@ export function StatsClient() {
     catMonth,
     catMinAmount,
     effectiveCategoryId,
-    creator,
+    pickedCreators,
     direction,
     directionLabel,
   ])
@@ -571,23 +653,16 @@ export function StatsClient() {
               </>
             )}
 
-            <FilterSelect
-              ariaLabel="登记人"
-              value={creator}
-              onChange={(value) => {
-                setCreator(value)
+            <CreatorPicker
+              options={creators}
+              value={pickedCreators}
+              onChange={(next) => {
+                setPickedCreators(next)
                 setDay(null)
                 setCatTopId(null)
                 setCatSubId(null)
               }}
-            >
-              <option value="">全部登记人</option>
-              {creators.map((name) => (
-                <option key={name} value={name}>
-                  {name}
-                </option>
-              ))}
-            </FilterSelect>
+            />
           </div>
 
           <div className="flex rounded-lg bg-muted p-0.5">

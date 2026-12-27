@@ -5,13 +5,18 @@
 --       同时支持时间 / 分类 / 登记人 / 批次 / 金额 / 分页，便于与筛选叠加。
 -- ============================================================
 
+-- 登记人多选改造：p_creator text → p_creators text[]，旧签名先删掉避免 PostgREST 重载歧义
+drop function if exists public.search_bill_dwd(
+  uuid, text, text, text, uuid[], text, text, numeric, numeric, boolean, integer, integer
+);
+
 create or replace function public.search_bill_dwd(
     p_family_id   uuid,
     p_keyword     text,
     p_year        text     default null,
     p_month       text     default null,   -- 'all' / null 表示全年
     p_category_ids uuid[]  default null,   -- 一级分类时由前端带上全部二级
-    p_creator     text     default null,
+    p_creators    text[]   default null,   -- null / 空数组 = 全部登记人
     p_batch_id    text     default null,
     p_min_amount  numeric  default null,
     p_max_amount  numeric  default null,
@@ -65,7 +70,11 @@ as $$
      )
 
      -- 登记人 / 金额
-     and (p_creator is null or d.creator_name = p_creator)
+     and (
+          p_creators is null
+       or cardinality(p_creators) = 0
+       or d.creator_name = any(p_creators)
+     )
      and (not p_exclude_zero or coalesce(d.net_amount, 0) <> 0)
      and (p_min_amount is null or d.net_amount >= p_min_amount)
      and (p_max_amount is null or d.net_amount <= p_max_amount)
@@ -86,7 +95,7 @@ as $$
 $$;
 
 grant execute on function public.search_bill_dwd(
-  uuid, text, text, text, uuid[], text, text, numeric, numeric, boolean, integer, integer
+  uuid, text, text, text, uuid[], text[], text, numeric, numeric, boolean, integer, integer
 ) to authenticated, anon;
 
 notify pgrst, 'reload schema';

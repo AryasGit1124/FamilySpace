@@ -877,16 +877,19 @@ export async function fetchOdsBatches(limit = 30): Promise<OdsBatch[]> {
   return [...map.values()].slice(0, limit)
 }
 
-/** 撤销一次导入：按 batch_id 删除该批次全部记录，返回删除条数 */
+/**
+ * 撤销一次导入：按 batch_id 删除该批次全部记录，返回删除的 ODS 条数
+ *
+ * 走 RPC 按 drop → dwd → ods 顺序删除。不能直接删 bill_ods：
+ * bill_dwd.ods_id 的外键是 ON DELETE SET NULL，会先把 dwd 行的 ods_id 置空，
+ * 触发 check 约束 bill_dwd_ods_source_check（import 行必须有 ods_id），整笔回滚。
+ */
 export async function deleteOdsBatch(batchId: string): Promise<number> {
   const supabase = await requireSupabase()
-  const familyId = await resolveFamilyId()
-  const { error, count } = await scoped(
-    supabase.from('bill_ods').delete({ count: 'exact' }).eq('batch_id', batchId),
-    familyId,
-  )
+  const { data, error } = await supabase.rpc('delete_bill_batch', { p_batch_id: batchId })
   if (error) throw error
-  return count ?? 0
+  const result = (data ?? null) as { ods_count?: number } | null
+  return result?.ods_count ?? 0
 }
 
 /** 账单明细（预览用，默认最近 200 条；可按批次过滤，时间倒序） */
@@ -947,7 +950,8 @@ export type StatFilterParams = {
   exactSubId?: string | null
   /** 钻「其他」时把没有分类的账单也带出来（统计里这些行已并入「其他」） */
   includeUncategorized?: boolean
-  creator?: string
+  /** 登记人多选：空 / 不传 = 全部 */
+  creators?: string[] | null
   /** 只看收入 / 支出 */
   nature?: 'income' | 'expense' | null
   minAmount?: number | null
@@ -989,7 +993,7 @@ export async function fetchMonthlySummary(
     p_month: params.month && params.month !== 'all' ? Number(params.month) : null,
     p_granularity: params.granularity,
     p_category_ids: params.categoryIds && params.categoryIds.length > 0 ? params.categoryIds : null,
-    p_creator: params.creator || null,
+    p_creators: params.creators && params.creators.length > 0 ? params.creators : null,
     p_min_amount: params.minAmount ?? null,
     p_max_amount: params.maxAmount ?? null,
     p_exclude_zero: params.excludeZero ?? false,
@@ -1014,7 +1018,7 @@ export async function fetchSubcategoryBucketStats(params: {
   /** 传了就是月视图（按日分桶），不传是年视图（按月分桶） */
   month?: number | null
   subCategoryId: string
-  creator?: string
+  creators?: string[] | null
   granularity: 'day' | 'month'
 }): Promise<StatBucketRow[]> {
   const pageSize = 500
@@ -1025,7 +1029,7 @@ export async function fetchSubcategoryBucketStats(params: {
       year: params.year,
       month: params.month ? String(params.month) : 'all',
       categoryId: params.subCategoryId,
-      creator: params.creator,
+      creators: params.creators,
       offset,
       limit: pageSize,
     })
@@ -1073,7 +1077,7 @@ export type CategoryBreakdownRow = {
 export async function fetchCategoryBreakdown(params: {
   year: string
   month?: string | null
-  creator?: string
+  creators?: string[] | null
   topId?: string | null
   /** 金额下限（筛大额明细用）：null = 不限 */
   minAmount?: number | null
@@ -1086,7 +1090,7 @@ export async function fetchCategoryBreakdown(params: {
     p_family_id: familyId,
     p_year: params.year ? Number(params.year) : null,
     p_month: params.month && params.month !== 'all' ? Number(params.month) : null,
-    p_creator: params.creator || null,
+    p_creators: params.creators && params.creators.length > 0 ? params.creators : null,
     p_top_id: params.topId || null,
     p_min_amount: typeof params.minAmount === 'number' ? params.minAmount : null,
     p_max_amount: null,
@@ -1142,7 +1146,7 @@ export async function fetchCategorySummary(params: StatFilterParams): Promise<St
     p_year: params.year ? Number(params.year) : null,
     p_month: params.month && params.month !== 'all' ? Number(params.month) : null,
     p_category_ids: params.categoryIds && params.categoryIds.length > 0 ? params.categoryIds : null,
-    p_creator: params.creator || null,
+    p_creators: params.creators && params.creators.length > 0 ? params.creators : null,
     p_min_amount: params.minAmount ?? null,
     p_max_amount: params.maxAmount ?? null,
     p_exclude_zero: params.excludeZero ?? false,
@@ -1307,7 +1311,9 @@ export async function fetchStatBillsPage(
   // 下钻分类：以 category_id 为准，实时解析父子层级后拼 or 条件
   const categoryFilter = await buildStatCategoryFilter(params)
   if (categoryFilter) query = query.or(categoryFilter)
-  if (params.creator) query = query.eq('creator_name', params.creator)
+  if (params.creators && params.creators.length > 0) {
+    query = query.in('creator_name', params.creators)
+  }
   // 支出侧口径：除 income 以外的全部（含 transfer / investment / other），与统计 RPC 保持一致
   if (params.nature === 'income') {
     query = query.eq('transaction_nature', 'income')
@@ -1373,7 +1379,9 @@ export async function fetchStatBillsTotals(
     query = query.gte('trade_time', start).lt('trade_time', end)
   }
   if (categoryFilter) query = query.or(categoryFilter)
-  if (params.creator) query = query.eq('creator_name', params.creator)
+  if (params.creators && params.creators.length > 0) {
+    query = query.in('creator_name', params.creators)
+  }
   // 支出侧口径：除 income 以外的全部（含 transfer / investment / other），与统计 RPC 保持一致
   if (params.nature === 'income') {
     query = query.eq('transaction_nature', 'income')
@@ -1427,8 +1435,8 @@ export type DwdBillFilters = {
   /** 下钻选中的分类 id：由数据层实时展开父子分类，优先于 categoryIds */
   categoryId?: string
   categoryIds?: string[] | null
-  /** 登记人姓名精确匹配 */
-  creator?: string
+  /** 登记人多选：精确匹配 creator_name，空数组 = 全部 */
+  creators?: string[] | null
   /** 关键词：商品 / 交易对方 / 备注 / 整行原始 JSON 模糊匹配 */
   keyword?: string
   minAmount?: number | null
@@ -1478,7 +1486,7 @@ export async function fetchDwdBillsPage(
       p_year: params.year ?? null,
       p_month: params.month ?? null,
       p_category_ids: rpcCategoryIds,
-      p_creator: params.creator ?? null,
+      p_creators: params.creators && params.creators.length > 0 ? params.creators : null,
       p_batch_id: params.batchId ?? null,
       p_min_amount: params.minAmount ?? null,
       p_max_amount: params.maxAmount ?? null,
@@ -1512,7 +1520,9 @@ export async function fetchDwdBillsPage(
       query = query.gte('trade_time', start).lt('trade_time', end)
     }
     if (categoryFilter) query = query.or(categoryFilter)
-    if (params.creator) query = query.eq('creator_name', params.creator)
+    if (params.creators && params.creators.length > 0) {
+      query = query.in('creator_name', params.creators)
+    }
     if (params.excludeZero) query = query.neq('net_amount', 0)
     if (params.minAmount != null) query = query.gte('net_amount', params.minAmount)
     if (params.maxAmount != null) query = query.lte('net_amount', params.maxAmount)

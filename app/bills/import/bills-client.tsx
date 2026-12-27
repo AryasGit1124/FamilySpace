@@ -103,7 +103,8 @@ const AMOUNT_OPTIONS: { value: AmountFilterType; label: string; hint?: string }[
 type FilterDraft = {
   batchId: string
   categoryId: string
-  creator: string
+  /** 登记人多选，空数组 = 全部 */
+  creators: string[]
   amountType: AmountFilterType
   minAmount: string
   maxAmount: string
@@ -112,7 +113,7 @@ type FilterDraft = {
 const EMPTY_DRAFT: FilterDraft = {
   batchId: '',
   categoryId: '',
-  creator: '',
+  creators: [],
   amountType: 'all',
   minAmount: '',
   maxAmount: '',
@@ -338,8 +339,8 @@ export function BillsClient() {
   const [amountType, setAmountType] = useState<AmountFilterType>('all')
   const [minAmount, setMinAmount] = useState('')
   const [maxAmount, setMaxAmount] = useState('')
-  /** 登记人筛选（来自 get_bill_creators RPC） */
-  const [creatorFilter, setCreatorFilter] = useState('')
+  /** 登记人筛选（多选，空数组 = 全部；来自 get_bill_creators RPC） */
+  const [creatorFilter, setCreatorFilter] = useState<string[]>([])
   const [creatorOptions, setCreatorOptions] = useState<string[]>([])
   /** 万能搜索：输入值 + 500ms 防抖后的查询值 */
   const [searchInput, setSearchInput] = useState('')
@@ -386,7 +387,7 @@ export function BillsClient() {
       // 下钻分类交给数据层实时展开（一级分类会带出全部二级分类）
       categoryId: filters.childId || filters.parentId || undefined,
       categoryIds,
-      creator: creatorFilter || undefined,
+      creators: creatorFilter.length > 0 ? creatorFilter : undefined,
       keyword: keyword || undefined,
       minAmount: amountBounds.min,
       maxAmount: amountBounds.max,
@@ -552,7 +553,7 @@ export function BillsClient() {
   const hasFilters = Boolean(
     filters.parentId ||
       filters.childId ||
-      creatorFilter ||
+      creatorFilter.length > 0 ||
       keyword ||
       selectedBatch ||
       amountType !== 'all' ||
@@ -563,7 +564,7 @@ export function BillsClient() {
   const activeFilterCount =
     (selectedBatch ? 1 : 0) +
     (filters.parentId || filters.childId ? 1 : 0) +
-    (creatorFilter ? 1 : 0) +
+    (creatorFilter.length > 0 ? 1 : 0) +
     (amountType !== 'all' ? 1 : 0)
 
   /** 打开抽屉时把当前条件复制为草稿，直接关闭不影响已生效条件 */
@@ -571,7 +572,7 @@ export function BillsClient() {
     setDraft({
       batchId: selectedBatch,
       categoryId: filters.childId || filters.parentId,
-      creator: creatorFilter,
+      creators: [...creatorFilter],
       amountType,
       minAmount,
       maxAmount,
@@ -588,7 +589,7 @@ export function BillsClient() {
       childId: selected?.parent_id ? selected.id : '',
     })
     setSelectedBatch(draft.batchId)
-    setCreatorFilter(draft.creator)
+    setCreatorFilter(draft.creators)
     setAmountType(draft.amountType)
     setMinAmount(draft.minAmount)
     setMaxAmount(draft.maxAmount)
@@ -1248,16 +1249,23 @@ export function BillsClient() {
               <p className="mb-2 text-xs font-semibold text-muted-foreground">登记人</p>
               <div className="flex flex-wrap gap-2">
                 <Chip
-                  active={!draft.creator}
-                  onClick={() => setDraft((prev) => ({ ...prev, creator: '' }))}
+                  active={draft.creators.length === 0}
+                  onClick={() => setDraft((prev) => ({ ...prev, creators: [] }))}
                 >
                   全部
                 </Chip>
                 {creatorOptions.map((name) => (
                   <Chip
                     key={name}
-                    active={draft.creator === name}
-                    onClick={() => setDraft((prev) => ({ ...prev, creator: name }))}
+                    active={draft.creators.includes(name)}
+                    onClick={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        creators: prev.creators.includes(name)
+                          ? prev.creators.filter((item) => item !== name)
+                          : [...prev.creators, name],
+                      }))
+                    }
                   >
                     {name}
                   </Chip>

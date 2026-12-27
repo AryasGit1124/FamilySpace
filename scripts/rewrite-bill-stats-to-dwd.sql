@@ -38,6 +38,7 @@ grant select on public.bill_categories to authenticated;
 -- ------------------------------------------------------------
 drop function if exists public.get_bill_stats(uuid, int, text, uuid[], text, numeric, numeric, boolean);
 drop function if exists public.get_bill_stats(uuid, int, int, text, uuid[], text, numeric, numeric, boolean);
+drop function if exists public.get_bill_stats(uuid, int, int, text, uuid[], text[], numeric, numeric, boolean);
 
 create or replace function public.get_bill_stats(
     p_family_id uuid,
@@ -45,7 +46,7 @@ create or replace function public.get_bill_stats(
     p_month int default null,            -- null = 全年
     p_granularity text default 'month',  -- day / month / year
     p_category_ids uuid[] default null,  -- null = 全部分类（前端展开后的子树 ids）
-    p_creator text default null,
+    p_creators text[] default null,      -- null / 空数组 = 全部登记人；多选按 IN 过滤
     p_min_amount numeric default null,
     p_max_amount numeric default null,
     p_exclude_zero boolean default false
@@ -80,7 +81,7 @@ as $$
     and (p_category_ids is null
          or b.category_id = any (p_category_ids)
          or b.subcategory_id = any (p_category_ids))
-    and (p_creator is null or p_creator = '' or b.creator_name = p_creator)
+    and (p_creators is null or cardinality(p_creators) = 0 or b.creator_name = any (p_creators))
     and (p_min_amount is null or coalesce(b.net_amount, 0) >= p_min_amount)
     and (p_max_amount is null or coalesce(b.net_amount, 0) <= p_max_amount)
     and (not p_exclude_zero or coalesce(b.net_amount, 0) <> 0)
@@ -88,7 +89,7 @@ as $$
   order by 1;
 $$;
 
-grant execute on function public.get_bill_stats(uuid, int, int, text, uuid[], text, numeric, numeric, boolean) to authenticated;
+grant execute on function public.get_bill_stats(uuid, int, int, text, uuid[], text[], numeric, numeric, boolean) to authenticated;
 
 -- ------------------------------------------------------------
 -- 2. 可选年份（下拉用）
@@ -176,13 +177,14 @@ grant execute on function public.get_bill_monthly_summary(uuid, int) to authenti
 drop function if exists public.get_bill_category_summary(uuid, int, uuid[], text, numeric, numeric, boolean);
 drop function if exists public.get_bill_category_summary(uuid, int, int, uuid[], text, numeric, numeric);
 drop function if exists public.get_bill_category_summary(uuid, int, int, uuid[], text, numeric, numeric, boolean);
+drop function if exists public.get_bill_category_summary(uuid, int, int, uuid[], text[], numeric, numeric, boolean);
 
 create or replace function public.get_bill_category_summary(
     p_family_id uuid,
     p_year int default null,
     p_month int default null,
     p_category_ids uuid[] default null,
-    p_creator text default null,
+    p_creators text[] default null,
     p_min_amount numeric default null,
     p_max_amount numeric default null,
     p_exclude_zero boolean default false
@@ -210,14 +212,14 @@ as $$
     and (p_category_ids is null
          or b.category_id = any (p_category_ids)
          or b.subcategory_id = any (p_category_ids))
-    and (p_creator is null or p_creator = '' or b.creator_name = p_creator)
+    and (p_creators is null or cardinality(p_creators) = 0 or b.creator_name = any (p_creators))
     and (p_min_amount is null or coalesce(b.net_amount, 0) >= p_min_amount)
     and (p_max_amount is null or coalesce(b.net_amount, 0) <= p_max_amount)
     and (not p_exclude_zero or coalesce(b.net_amount, 0) <> 0)
   group by 1;
 $$;
 
-grant execute on function public.get_bill_category_summary(uuid, int, int, uuid[], text, numeric, numeric, boolean) to authenticated;
+grant execute on function public.get_bill_category_summary(uuid, int, int, uuid[], text[], numeric, numeric, boolean) to authenticated;
 
 -- ------------------------------------------------------------
 -- 6. 分类钻取汇总：一级 → 二级（统计页「分类统计」Tab 用）
@@ -240,12 +242,13 @@ grant execute on function public.get_bill_category_summary(uuid, int, int, uuid[
 -- ------------------------------------------------------------
 drop function if exists public.get_bill_category_breakdown(uuid, int, int, text, uuid);
 drop function if exists public.get_bill_category_breakdown(uuid, int, int, text, uuid, numeric, numeric);
+drop function if exists public.get_bill_category_breakdown(uuid, int, int, text[], uuid, numeric, numeric);
 
 create or replace function public.get_bill_category_breakdown(
     p_family_id uuid,
     p_year int default null,
     p_month int default null,
-    p_creator text default null,
+    p_creators text[] default null,
     p_top_id uuid default null,
     p_min_amount numeric default null,
     p_max_amount numeric default null
@@ -301,7 +304,7 @@ as $$
            or extract(year from d.trade_time at time zone 'Asia/Shanghai') = p_year)
       and (p_month is null
            or extract(month from d.trade_time at time zone 'Asia/Shanghai') = p_month)
-      and (p_creator is null or p_creator = '' or d.creator_name = p_creator)
+      and (p_creators is null or cardinality(p_creators) = 0 or d.creator_name = any (p_creators))
       and (p_min_amount is null or coalesce(d.net_amount, 0) >= p_min_amount)
       and (p_max_amount is null or coalesce(d.net_amount, 0) <= p_max_amount)
   )
@@ -322,6 +325,6 @@ as $$
   order by 3 desc;
 $$;
 
-grant execute on function public.get_bill_category_breakdown(uuid, int, int, text, uuid, numeric, numeric) to authenticated;
+grant execute on function public.get_bill_category_breakdown(uuid, int, int, text[], uuid, numeric, numeric) to authenticated;
 
 notify pgrst, 'reload schema';
