@@ -7,6 +7,9 @@
 --   3. 回填历史数据（按 ods_id 关联 bill_ods）
 --   4. 重建 process_bill_batch：INSERT 时直接写入 o.raw_data
 --      并把规则匹配改为 match_type = 'all' / 'any' 语义
+--      规则命中二级分类时拆成 category_id = 一级 + subcategory_id = 二级
+--      （与 apply_category_rules / 手工分类一致；只影响此后写入的行，
+--        历史行保持原样，统计侧用 coalesce 兼容两种形态）
 -- ============================================================
 
 -- 1. 字段
@@ -283,13 +286,19 @@ BEGIN
 
         v.transaction_nature,
 
-        matched_rule.category_id,
-
         /*
-         * bill_categories 使用 parent_id 管理层级，
-         * 所以只需要保存最终命中的 category_id。
+         * 分类拆成两列存，和 apply_category_rules / 手工分类保持同一语义：
+         *   category_id    = 一级分类（命中二级时取父级）
+         *   subcategory_id = 二级分类（命中一级时为空）
+         * 这样按一级聚合、按二级筛选都不用再回溯父子层级。
          */
-        NULL AS subcategory_id,
+        COALESCE(matched_rule.parent_id, matched_rule.category_id),
+
+        CASE
+            WHEN matched_rule.parent_id IS NULL
+                THEN NULL
+            ELSE matched_rule.category_id
+        END AS subcategory_id,
 
         matched_rule.rule_id,
 
@@ -321,9 +330,17 @@ BEGIN
     LEFT JOIN LATERAL (
         SELECT
             r.id AS rule_id,
-            r.category_id
+            r.category_id,
+            c.parent_id
 
         FROM public.bill_category_rules r
+
+        /*
+         * 取规则目标分类的父级：
+         * 命中二级分类时 parent_id 非空，写入时拆成「一级 + 二级」两列。
+         */
+        LEFT JOIN public.bill_categories c
+          ON c.id = r.category_id
 
         WHERE r.family_id = v.family_id
           AND r.enabled = true

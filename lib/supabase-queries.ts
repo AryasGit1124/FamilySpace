@@ -690,9 +690,19 @@ export async function insertOdsBills(params: {
   if (!familyId) throw new Error('没有找到当前家庭，请重新登录后再导入')
   const creator = await resolveCreator()
 
+  // 同一份账单里重复出现的行只保留最后一条；没交易单号的行无法判定重复，全部保留
+  const byTradeNo = new Map<string, OdsBill>()
+  const withoutTradeNo: OdsBill[] = []
+  for (const row of rows) {
+    const tradeNo = row.tradeNo?.trim() ?? ''
+    if (tradeNo) byTradeNo.set(tradeNo, row)
+    else withoutTradeNo.push(row)
+  }
+  const uniqueRows = [...byTradeNo.values(), ...withoutTradeNo]
+
   let saved = 0
-  for (let start = 0; start < rows.length; start += ODS_BILL_BATCH_SIZE) {
-    const batch = rows.slice(start, start + ODS_BILL_BATCH_SIZE).map((row) => ({
+  for (let start = 0; start < uniqueRows.length; start += ODS_BILL_BATCH_SIZE) {
+    const batch = uniqueRows.slice(start, start + ODS_BILL_BATCH_SIZE).map((row) => ({
       family_id: familyId,
       source,
       batch_id: batchId,
@@ -706,7 +716,8 @@ export async function insertOdsBills(params: {
       amount: row.amount,
       pay_method: row.payMethod,
       status: row.status,
-      trade_no: row.tradeNo,
+      // 空串会与唯一索引冲突，统一存 NULL
+      trade_no: row.tradeNo?.trim() || null,
       merchant_no: row.merchantNo,
       remark: row.remark,
       raw_data: row.rawData,
@@ -714,10 +725,13 @@ export async function insertOdsBills(params: {
       creator_id: creator.id,
       creator_name: creator.name,
     }))
-    const { error } = await supabase.from('bill_ods').insert(batch)
+    // 同一条交易（family_id + trade_no）已存在时覆盖旧记录，避免重复导入翻倍
+    const { error } = await supabase
+      .from('bill_ods')
+      .upsert(batch, { onConflict: 'family_id,trade_no' })
     if (error) throw error
     saved += batch.length
-    onProgress?.(saved, rows.length)
+    onProgress?.(saved, uniqueRows.length)
   }
   return saved
 }
@@ -922,6 +936,10 @@ export type StatFilterParams = {
   categoryIds?: string[] | null
   /** 下钻选中的分类 id（一级分类会展开其全部二级分类） */
   categoryId?: string | null
+  /** 只精确匹配这个分类 id（不展开子树）：分类钻取点到某一级/二级时用 */
+  exactCategoryId?: string | null
+  /** 钻「其他」时把没有分类的账单也带出来（统计里这些行已并入「其他」） */
+  includeUncategorized?: boolean
   creator?: string
   /** 只看收入 / 支出 */
   nature?: 'income' | 'expense' | null
@@ -1025,6 +1043,59 @@ export async function fetchSubcategoryBucketStats(params: {
       total_expense: value.expense,
       total_income: value.income,
     }))
+}
+
+/** 分类钻取的一行：一级或二级分类在该口径下的合计 */
+export type CategoryBreakdownRow = {
+  category_id: string
+  /** true = 一级分类行；false = 二级分类行 */
+  is_top: boolean
+  total_expense: number
+  total_income: number
+  bill_count: number
+  /** 分方向笔数：明细列表只取一个方向，截断提示要用对应方向的笔数 */
+  expense_count: number
+  income_count: number
+}
+
+/**
+ * 分类钻取汇总：基于清洗后的 bill_dwd，一级合计 = Σ二级 = Σ明细，三层口径一致。
+ * topId 传 null 列出所有一级分类；传某一级分类 id 则列出其下二级分类
+ * （直接记在该一级、未细分的行会以该一级 id 出现）。
+ */
+export async function fetchCategoryBreakdown(params: {
+  year: string
+  month?: string | null
+  creator?: string
+  topId?: string | null
+  /** 金额下限（筛大额明细用）：null = 不限 */
+  minAmount?: number | null
+}): Promise<CategoryBreakdownRow[]> {
+  const supabase = await requireSupabase()
+  const familyId = await resolveFamilyId()
+  if (!familyId) return []
+
+  const { data, error } = await supabase.rpc('get_bill_category_breakdown', {
+    p_family_id: familyId,
+    p_year: params.year ? Number(params.year) : null,
+    p_month: params.month && params.month !== 'all' ? Number(params.month) : null,
+    p_creator: params.creator || null,
+    p_top_id: params.topId || null,
+    p_min_amount: typeof params.minAmount === 'number' ? params.minAmount : null,
+    p_max_amount: null,
+  })
+  if (error) throw error
+
+  // numeric 列经 PostgREST 返回可能是字符串，统一转成数字
+  return ((data ?? []) as Array<Record<string, unknown>>).map((row) => ({
+    category_id: String(row.category_id),
+    is_top: Boolean(row.is_top),
+    total_expense: Number(row.total_expense ?? 0),
+    total_income: Number(row.total_income ?? 0),
+    bill_count: Number(row.bill_count ?? 0),
+    expense_count: Number(row.expense_count ?? 0),
+    income_count: Number(row.income_count ?? 0),
+  }))
 }
 
 /**
@@ -1134,7 +1205,20 @@ async function resolveCategoryFilter(selectedId: string): Promise<ResolvedCatego
 async function buildStatCategoryFilter(params: {
   categoryId?: string | null
   categoryIds?: string[] | null
+  exactCategoryId?: string | null
+  includeUncategorized?: boolean
 }): Promise<string | null> {
+  // 分类钻取：只看这一个分类本身，不展开子树。
+  // 库里两种存法都有（category_id=二级 / subcategory_id=二级），两列都要匹配；
+  // 无分类的账单在统计里已并入「其他」，钻「其他」时要把它们一起带出来。
+  if (params.exactCategoryId) {
+    const parts = [
+      `category_id.eq.${params.exactCategoryId}`,
+      `subcategory_id.eq.${params.exactCategoryId}`,
+    ]
+    if (params.includeUncategorized) parts.push('category_id.is.null')
+    return parts.join(',')
+  }
   if (!params.categoryId) {
     return params.categoryIds && params.categoryIds.length > 0
       ? categoryIdOr(params.categoryIds)
@@ -1211,7 +1295,12 @@ export async function fetchStatBillsPage(
   const categoryFilter = await buildStatCategoryFilter(params)
   if (categoryFilter) query = query.or(categoryFilter)
   if (params.creator) query = query.eq('creator_name', params.creator)
-  if (params.nature) query = query.eq('transaction_nature', params.nature)
+  // 支出侧口径：除 income 以外的全部（含 transfer / investment / other），与统计 RPC 保持一致
+  if (params.nature === 'income') {
+    query = query.eq('transaction_nature', 'income')
+  } else if (params.nature === 'expense') {
+    query = query.or('transaction_nature.neq.income,transaction_nature.is.null')
+  }
   if (params.excludeZero) query = query.neq('net_amount', 0)
   if (typeof params.minAmount === 'number') query = query.gte('net_amount', params.minAmount)
   if (typeof params.maxAmount === 'number') query = query.lte('net_amount', params.maxAmount)
@@ -1272,7 +1361,12 @@ export async function fetchStatBillsTotals(
   }
   if (categoryFilter) query = query.or(categoryFilter)
   if (params.creator) query = query.eq('creator_name', params.creator)
-  if (params.nature) query = query.eq('transaction_nature', params.nature)
+  // 支出侧口径：除 income 以外的全部（含 transfer / investment / other），与统计 RPC 保持一致
+  if (params.nature === 'income') {
+    query = query.eq('transaction_nature', 'income')
+  } else if (params.nature === 'expense') {
+    query = query.or('transaction_nature.neq.income,transaction_nature.is.null')
+  }
   if (params.excludeZero) query = query.neq('net_amount', 0)
   if (typeof params.minAmount === 'number') query = query.gte('net_amount', params.minAmount)
   if (typeof params.maxAmount === 'number') query = query.lte('net_amount', params.maxAmount)

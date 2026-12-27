@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ChevronLeft, Loader2 } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Loader2 } from 'lucide-react'
 import { PageHeader } from '@/components/page-header'
 import {
   Dialog,
@@ -25,18 +25,22 @@ import {
   fetchBillRawData,
   fetchBillStatCreators,
   fetchBillStatYears,
+  fetchCategoryBreakdown,
   fetchMonthlySummary,
   fetchStatBillsPage,
   fetchSubcategoryBucketStats,
   type BillCategory,
+  type CategoryBreakdownRow,
   type StatBucketRow,
 } from '@/lib/supabase-queries'
 import { cn } from '@/lib/utils'
 
-/** 账单日历：年 → 月 → 日 三级下钻，最后落到当天明细 */
+/** 账单统计：时间日历（年 → 月 → 日）+ 分类统计（一级 → 二级 → 明细） */
 type Direction = 'expense' | 'income'
+type View = 'calendar' | 'category'
 
 const WEEK_LABELS = ['日', '一', '二', '三', '四', '五', '六']
+const MONTH_LABELS = ['1 月', '2 月', '3 月', '4 月', '5 月', '6 月', '7 月', '8 月', '9 月', '10 月', '11 月', '12 月']
 
 const pad2 = (value: number) => String(value).padStart(2, '0')
 
@@ -58,7 +62,10 @@ function buildMonthCells(year: number, month: number): (string | null)[] {
   return cells
 }
 
-/** 下拉筛选：原生 select，移动端自带滚轮，省掉额外弹层 */
+const percent = (value: number, total: number) =>
+  total > 0 ? `${((value / total) * 100).toFixed(1)}%` : '0%'
+
+/** 统一下拉外观：手机上撑满格子，点按面积更大 */
 function FilterSelect({
   value,
   onChange,
@@ -87,39 +94,256 @@ export function StatsClient() {
     const now = new Date()
     return {
       key: `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`,
+      monthKey: `${now.getFullYear()}-${pad2(now.getMonth() + 1)}`,
       year: String(now.getFullYear()),
     }
   }, [])
 
+  // 共享筛选
   const [years, setYears] = useState<string[]>([])
   const [categories, setCategories] = useState<BillCategory[]>([])
   const [creators, setCreators] = useState<string[]>([])
-
   const [year, setYear] = useState(today.year)
+  const [creator, setCreator] = useState('')
   const [direction, setDirection] = useState<Direction>('expense')
+
+  const [view, setView] = useState<View>('calendar')
+
+  // 日历视图：分类筛选 + 月 / 日下钻
   const [categoryId, setCategoryId] = useState('')
   const [subCategoryId, setSubCategoryId] = useState('')
-  const [creator, setCreator] = useState('')
-
-  /** null 表示年视图（看 12 个月），有值表示月视图 */
   const [month, setMonth] = useState<number | null>(null)
-  /** 选中的某一天 YYYY-MM-DD，进入当天明细 */
   const [day, setDay] = useState<string | null>(null)
-
   const [buckets, setBuckets] = useState<StatBucketRow[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
+  // 分类视图：月度筛选 + 金额筛选 + 一级 / 二级下钻
+  const [catMonth, setCatMonth] = useState('all')
+  /** 金额下限（筛大额账单），'' = 不限 */
+  const [catMinAmount, setCatMinAmount] = useState('')
+  const [catTopId, setCatTopId] = useState<string | null>(null)
+  const [catSubId, setCatSubId] = useState<string | null>(null)
+  const [catRows, setCatRows] = useState<CategoryBreakdownRow[]>([])
+  const [catLoading, setCatLoading] = useState(false)
+  const [catError, setCatError] = useState('')
+
+  // 明细列表（两个视图共用）+ 原始数据弹窗
   const [detailRows, setDetailRows] = useState<StatBill[]>([])
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailError, setDetailError] = useState('')
-  /** 弹出框展示的单条明细 */
+  const [detailEmptyHint, setDetailEmptyHint] = useState('没有记录')
   const [activeBill, setActiveBill] = useState<StatBill | null>(null)
-  /** 弹窗里的原始行数据（bill_dwd.raw_data），打开时按需拉取 */
   const [rawData, setRawData] = useState<Record<string, string> | null>(null)
   const [rawLoading, setRawLoading] = useState(false)
   const [rawError, setRawError] = useState('')
 
+  const directionLabel = direction === 'expense' ? '支出' : '收入'
+
+  // 基础数据：年份 / 分类 / 登记人
+  useEffect(() => {
+    let active = true
+    void (async () => {
+      try {
+        const [nextYears, nextCategories, nextCreators] = await Promise.all([
+          fetchBillStatYears(),
+          fetchBillCategories(),
+          fetchBillStatCreators(),
+        ])
+        if (!active) return
+        setYears(nextYears)
+        setCategories(nextCategories)
+        setCreators(nextCreators)
+      } catch (err) {
+        if (active) setError(describeBillError(err))
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const topCategories = useMemo(() => categories.filter((item) => !item.parent_id), [categories])
+  // 统计口径里没有分类的账单并入「其他」一级分类，钻取时也要把它们带出来
+  const uncategorizedTopId = useMemo(
+    () => categories.find((item) => !item.parent_id && item.name === '其他')?.id ?? null,
+    [categories],
+  )
+  const categoryById = useMemo(
+    () => new Map(categories.map((item) => [item.id, item])),
+    [categories],
+  )
+  const yearOptions = useMemo(() => {
+    const set = new Set(years)
+    set.add(today.year)
+    set.add(year)
+    return [...set].sort((a, b) => Number(b) - Number(a))
+  }, [years, year, today.year])
+  const subCategoryOptions = useMemo(
+    () =>
+      categories
+        .filter((item) => (categoryId ? item.parent_id === categoryId : Boolean(item.parent_id)))
+        .map((item) => ({
+          id: item.id,
+          label: categoryId
+            ? item.name
+            : `${categoryById.get(item.parent_id ?? '')?.name ?? ''}·${item.name}`,
+        })),
+    [categories, categoryId, categoryById],
+  )
+  const effectiveCategoryId = subCategoryId || categoryId
+
+  // 日历视图聚合
+  useEffect(() => {
+    if (view !== 'calendar') return
+    let active = true
+    setLoading(true)
+    setError('')
+    void (async () => {
+      try {
+        const nextRows = subCategoryId
+          ? await fetchSubcategoryBucketStats({
+              year,
+              month,
+              subCategoryId,
+              creator,
+              granularity: month ? 'day' : 'month',
+            })
+          : await fetchMonthlySummary({
+              year,
+              month: month ? String(month) : 'all',
+              granularity: month ? 'day' : 'month',
+              categoryIds: categoryId ? [...categorySubtreeIds(categories, categoryId)] : null,
+              creator,
+            })
+        if (!active) return
+        setBuckets(nextRows)
+      } catch (err) {
+        if (!active) return
+        setBuckets([])
+        setError(
+          isMissingBillTable(err)
+            ? '账单数据表还没创建，请先在 Supabase 执行建表脚本。'
+            : describeBillError(err),
+        )
+      } finally {
+        if (active) setLoading(false)
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [view, year, month, categoryId, subCategoryId, creator, categories])
+
+  // 分类视图聚合
+  useEffect(() => {
+    if (view !== 'category' || catSubId) return
+    let active = true
+    setCatLoading(true)
+    setCatError('')
+    void (async () => {
+      try {
+        const nextRows = await fetchCategoryBreakdown({
+          year,
+          month: catMonth,
+          creator,
+          topId: catTopId,
+          minAmount: catMinAmount ? Number(catMinAmount) : null,
+        })
+        if (!active) return
+        setCatRows(nextRows)
+      } catch (err) {
+        if (!active) return
+        setCatRows([])
+        setCatError(
+          isMissingBillTable(err)
+            ? '账单数据表还没创建，请先在 Supabase 执行建表脚本。'
+            : describeBillError(err),
+        )
+      } finally {
+        if (active) setCatLoading(false)
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [view, year, catMonth, catMinAmount, creator, catTopId, catSubId])
+
+  // 明细列表的目标：日历的某一天，或分类视图的某个二级分类
+  const detailTarget = useMemo(() => {
+    if (view === 'calendar' && day) {
+      return { kind: 'day' as const, date: day, includeUncategorized: false }
+    }
+    if (view === 'category' && catSubId) {
+      return {
+        kind: 'cat' as const,
+        id: catSubId,
+        includeUncategorized: catSubId === uncategorizedTopId,
+      }
+    }
+    return null
+  }, [view, day, catSubId, uncategorizedTopId])
+
+  useEffect(() => {
+    if (!detailTarget) {
+      setDetailRows([])
+      setDetailError('')
+      return
+    }
+    let active = true
+    setDetailLoading(true)
+    setDetailError('')
+    setDetailEmptyHint(
+      detailTarget.kind === 'day' ? `这天没有${directionLabel}记录` : `这个分类没有${directionLabel}记录`,
+    )
+    void (async () => {
+      try {
+        const nextRows = await fetchStatBillsPage({
+          year,
+          ...(detailTarget.kind === 'day'
+            ? { date: detailTarget.date, categoryId: effectiveCategoryId || null }
+            : {
+                month: catMonth,
+                // 收入全部归「其他」，收入方向下钻「其他」时不再按分类过滤
+                exactCategoryId:
+                  detailTarget.includeUncategorized && direction === 'income'
+                    ? null
+                    : detailTarget.id,
+                includeUncategorized: detailTarget.includeUncategorized,
+              }),
+          creator,
+          nature: direction,
+          // 分类视图的金额下限筛选同样作用在明细上，保证和上方分类合计同口径
+          minAmount:
+            detailTarget.kind === 'cat' && catMinAmount ? Number(catMinAmount) : undefined,
+          offset: 0,
+          limit: 200,
+        })
+        if (!active) return
+        setDetailRows(nextRows)
+      } catch (err) {
+        if (!active) return
+        setDetailRows([])
+        setDetailError(describeBillError(err))
+      } finally {
+        if (active) setDetailLoading(false)
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [
+    detailTarget,
+    year,
+    catMonth,
+    catMinAmount,
+    effectiveCategoryId,
+    creator,
+    direction,
+    directionLabel,
+  ])
+
+  // 原始数据弹窗：按 id 单独取 raw_data
   useEffect(() => {
     if (!activeBill) {
       setRawData(null)
@@ -145,160 +369,23 @@ export function StatsClient() {
     }
   }, [activeBill])
 
-  // 筛选项：年份 / 一级分类 / 登记人
-  useEffect(() => {
-    let active = true
-    void (async () => {
-      try {
-        const [yearList, categoryList, creatorList] = await Promise.all([
-          fetchBillStatYears(),
-          fetchBillCategories(),
-          fetchBillStatCreators(),
-        ])
-        if (!active) return
-        setYears(yearList)
-        setCategories(categoryList)
-        setCreators(creatorList)
-      } catch (err) {
-        if (active) setError(describeBillError(err))
-      }
-    })()
-    return () => {
-      active = false
-    }
-  }, [])
-
-  const topCategories = useMemo(
-    () => categories.filter((category) => !category.parent_id),
-    [categories],
-  )
-  const categoryById = useMemo(
-    () => new Map(categories.map((category) => [category.id, category])),
-    [categories],
-  )
-  const yearOptions = useMemo(() => {
-    const set = new Set(years)
-    set.add(today.year)
-    set.add(year)
-    return [...set].sort((a, b) => Number(b) - Number(a))
-  }, [years, year, today.year])
-
-  /** 二级分类选项：选了一级就只列它的子类，否则列全部子类并带上级前缀 */
-  const subCategoryOptions = useMemo(() => {
-    return categories
-      .filter((category) => (categoryId ? category.parent_id === categoryId : !!category.parent_id))
-      .map((category) => ({
-        id: category.id,
-        label: categoryId
-          ? category.name
-          : `${categoryById.get(category.parent_id ?? '')?.name ?? ''}·${category.name}`,
-      }))
-  }, [categories, categoryId, categoryById])
-
-  /** 实际生效的分类筛选：二级优先 */
-  const effectiveCategoryId = subCategoryId || categoryId
-
-  // 年视图按月聚合，月视图按日聚合。
-  // 用 active 标记丢弃过期响应：切换筛选时旧请求可能更晚返回，不能让它覆盖新结果。
-  useEffect(() => {
-    let active = true
-    setLoading(true)
-    setError('')
-    void (async () => {
-      try {
-        // 二级分类：统计 RPC 只认一级分类，改走明细表本地汇总
-        const rows = subCategoryId
-          ? await fetchSubcategoryBucketStats({
-              year,
-              month,
-              subCategoryId,
-              creator,
-              granularity: month ? 'day' : 'month',
-            })
-          : await fetchMonthlySummary({
-              year,
-              month: month ? String(month) : 'all',
-              granularity: month ? 'day' : 'month',
-              categoryIds: categoryId ? [...categorySubtreeIds(categories, categoryId)] : null,
-              creator,
-            })
-        if (!active) return
-        setBuckets(rows)
-      } catch (err) {
-        if (!active) return
-        setBuckets([])
-        setError(
-          isMissingBillTable(err)
-            ? '账单数据表还没创建，请先在 Supabase 执行建表脚本。'
-            : describeBillError(err),
-        )
-      } finally {
-        if (active) setLoading(false)
-      }
-    })()
-    return () => {
-      active = false
-    }
-  }, [year, month, categoryId, subCategoryId, creator, categories])
-
-  // 选中某天时，取这一天的明细列表
-  useEffect(() => {
-    if (!day) {
-      setDetailRows([])
-      setDetailError('')
-      return
-    }
-    let active = true
-    setDetailLoading(true)
-    setDetailError('')
-    void (async () => {
-      try {
-        const rows = await fetchStatBillsPage({
-          year,
-          date: day,
-          categoryId: effectiveCategoryId || null,
-          creator,
-          nature: direction,
-          offset: 0,
-          limit: 200,
-        })
-        if (!active) return
-        setDetailRows(rows)
-      } catch (err) {
-        if (!active) return
-        setDetailRows([])
-        setDetailError(describeBillError(err))
-      } finally {
-        if (active) setDetailLoading(false)
-      }
-    })()
-    return () => {
-      active = false
-    }
-  }, [day, year, effectiveCategoryId, creator, direction])
-
-  /** 当前口径下的金额：支出或收入 */
   const valueOf = useCallback(
     (row: StatBucketRow) => (direction === 'expense' ? row.total_expense : row.total_income),
     [direction],
   )
-
   const bucketMap = useMemo(() => {
     const map = new Map<string, number>()
     for (const row of buckets) map.set(row.bucket, valueOf(row))
     return map
   }, [buckets, valueOf])
-
   const scopeTotal = useMemo(
     () => buckets.reduce((sum, row) => sum + valueOf(row), 0),
     [buckets, valueOf],
   )
-
   const monthCells = useMemo(
     () => (month ? buildMonthCells(Number(year), month) : []),
     [year, month],
   )
-
   const maxDayValue = useMemo(() => {
     let max = 0
     for (const key of monthCells) {
@@ -308,21 +395,82 @@ export function StatsClient() {
     return max
   }, [monthCells, bucketMap])
 
-  const directionLabel = direction === 'expense' ? '支出' : '收入'
+  const catValueOf = useCallback(
+    (row: CategoryBreakdownRow) =>
+      direction === 'expense' ? row.total_expense : row.total_income,
+    [direction],
+  )
+  const catCountOf = useCallback(
+    (row: CategoryBreakdownRow) =>
+      direction === 'expense' ? row.expense_count : row.income_count,
+    [direction],
+  )
+  const catTotal = useMemo(
+    () => catRows.reduce((sum, row) => sum + catValueOf(row), 0),
+    [catRows, catValueOf],
+  )
+  // 收入一律归「其他」，其它一级分类收入恒为 0，列表里不显示空行
+  const visibleCatRows = useMemo(
+    () => catRows.filter((row) => catValueOf(row) !== 0),
+    [catRows, catValueOf],
+  )
+  // 进入明细层后 catRows 仍停在上层（二级列表），用它取当前二级分类的真实合计与笔数
+  const catSubRow = useMemo(
+    () => (catSubId ? catRows.find((row) => row.category_id === catSubId) ?? null : null),
+    [catRows, catSubId],
+  )
 
-  const subtitle = day
-    ? `${day.slice(0, 4)} 年 ${Number(day.slice(5, 7))} 月 ${Number(day.slice(8, 10))} 日 · ${directionLabel}明细`
-    : month
-      ? `${year} 年 ${month} 月 · ${directionLabel} · 点击某天查看明细`
-      : `${year} 年 · ${directionLabel} · 点击月份查看每天`
+  // 分类视图的金额筛选提示（拼在副标题末尾）
+  const catAmountLabel = catMinAmount ? ` · ≥${Number(catMinAmount)} 元` : ''
+
+  const subtitle =
+    view === 'calendar'
+      ? day
+        ? `${day.slice(0, 4)} 年 ${Number(day.slice(5, 7))} 月 ${Number(day.slice(8, 10))} 日 · ${directionLabel}明细`
+        : month
+          ? `${year} 年 ${month} 月 · ${directionLabel} · 点击某天查看明细`
+          : `${year} 年 · ${directionLabel} · 点击月份查看每天`
+      : catSubId
+        ? `${categoryById.get(catSubId)?.name ?? '未匹配分类'} · ${directionLabel}明细${catAmountLabel}`
+        : catTopId
+          ? `${categoryById.get(catTopId)?.name ?? ''} · ${directionLabel}二级分类${catAmountLabel}`
+          : `${year} 年${catMonth !== 'all' ? ` ${Number(catMonth)} 月` : ''} · 按${directionLabel}分类统计${catAmountLabel}`
 
   return (
     <>
-      <PageHeader title="账单日历" subtitle={subtitle} />
+      <PageHeader title="账单统计" subtitle={subtitle} />
+
+      {/* Tab：时间日历 / 分类统计，两个视图共享筛选栏与明细弹窗 */}
+      <div className="mx-3 mb-3 flex rounded-xl bg-muted p-0.5 md:mx-5">
+        {([
+          ['calendar', '时间日历'],
+          ['category', '分类统计'],
+        ] as const).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => {
+              setView(key)
+              if (key === 'calendar') {
+                setCatTopId(null)
+                setCatSubId(null)
+              } else {
+                setMonth(null)
+                setDay(null)
+              }
+            }}
+            className={cn(
+              'flex-1 rounded-lg py-1.5 text-xs font-medium transition-colors',
+              view === key ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground',
+            )}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
 
       <div className="space-y-3 px-3 pb-10 md:px-5">
-        {/* 筛选：年份 / 一级分类 / 二级分类 / 登记人 / 收支
-            手机上排成两列，宽屏一行铺开 */}
+        {/* 筛选栏 */}
         <div className="space-y-2 rounded-xl border bg-card/60 p-2">
           <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
             <FilterSelect
@@ -332,6 +480,8 @@ export function StatsClient() {
                 setYear(value)
                 setMonth(null)
                 setDay(null)
+                setCatTopId(null)
+                setCatSubId(null)
               }}
             >
               {yearOptions.map((option) => (
@@ -341,39 +491,79 @@ export function StatsClient() {
               ))}
             </FilterSelect>
 
-            <FilterSelect
-              ariaLabel="一级分类"
-              value={categoryId}
-              onChange={(value) => {
-                setCategoryId(value)
-                // 换了一级分类，原来的二级分类不再适用
-                setSubCategoryId('')
-                setDay(null)
-              }}
-            >
-              <option value="">全部一级分类</option>
-              {topCategories.map((category) => (
-                <option key={category.id} value={category.id}>
-                  {category.name}
-                </option>
-              ))}
-            </FilterSelect>
+            {view === 'calendar' ? (
+              <>
+                <FilterSelect
+                  ariaLabel="一级分类"
+                  value={categoryId}
+                  onChange={(value) => {
+                    setCategoryId(value)
+                    setSubCategoryId('')
+                    setDay(null)
+                  }}
+                >
+                  <option value="">全部一级分类</option>
+                  {topCategories.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name}
+                    </option>
+                  ))}
+                </FilterSelect>
 
-            <FilterSelect
-              ariaLabel="二级分类"
-              value={subCategoryId}
-              onChange={(value) => {
-                setSubCategoryId(value)
-                setDay(null)
-              }}
-            >
-              <option value="">全部二级分类</option>
-              {subCategoryOptions.map((option) => (
-                <option key={option.id} value={option.id}>
-                  {option.label}
-                </option>
-              ))}
-            </FilterSelect>
+                <FilterSelect
+                  ariaLabel="二级分类"
+                  value={subCategoryId}
+                  onChange={(value) => {
+                    setSubCategoryId(value)
+                    setDay(null)
+                  }}
+                >
+                  <option value="">全部二级分类</option>
+                  {subCategoryOptions.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {option.label}
+                    </option>
+                  ))}
+                </FilterSelect>
+              </>
+            ) : (
+              <>
+                <FilterSelect
+                  ariaLabel="月份"
+                  value={catMonth}
+                  onChange={(value) => {
+                    setCatMonth(value)
+                    setCatTopId(null)
+                    setCatSubId(null)
+                  }}
+                >
+                  <option value="all">全部月份</option>
+                  {MONTH_LABELS.map((label, index) => (
+                    <option key={label} value={pad2(index + 1)}>
+                      {label}
+                    </option>
+                  ))}
+                </FilterSelect>
+
+                <FilterSelect
+                  ariaLabel="金额筛选"
+                  value={catMinAmount}
+                  onChange={(value) => {
+                    setCatMinAmount(value)
+                    setCatTopId(null)
+                    setCatSubId(null)
+                  }}
+                >
+                  <option value="">不限金额</option>
+                  <option value="100">≥ 100 元</option>
+                  <option value="500">≥ 500 元</option>
+                  <option value="1000">≥ 1,000 元</option>
+                  <option value="2000">≥ 2,000 元</option>
+                  <option value="5000">≥ 5,000 元</option>
+                  <option value="10000">≥ 10,000 元</option>
+                </FilterSelect>
+              </>
+            )}
 
             <FilterSelect
               ariaLabel="登记人"
@@ -381,6 +571,8 @@ export function StatsClient() {
               onChange={(value) => {
                 setCreator(value)
                 setDay(null)
+                setCatTopId(null)
+                setCatSubId(null)
               }}
             >
               <option value="">全部登记人</option>
@@ -400,6 +592,7 @@ export function StatsClient() {
                 onClick={() => {
                   setDirection(value)
                   setDay(null)
+                  setCatSubId(null)
                 }}
                 className={cn(
                   'flex-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors',
@@ -414,231 +607,270 @@ export function StatsClient() {
           </div>
         </div>
 
-        {/* 层级标题：年 / 月 / 日 + 当前口径合计 */}
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1">
-            {(month !== null || day !== null) && (
-              <button
-                type="button"
-                onClick={() => {
-                  if (day) setDay(null)
-                  else setMonth(null)
-                }}
-                className="flex items-center gap-0.5 rounded-lg px-1 py-0.5 text-xs text-muted-foreground hover:bg-muted"
-              >
-                <ChevronLeft className="size-3.5" aria-hidden="true" />
-                {day ? `${month} 月` : `${year} 年`}
-              </button>
-            )}
-            <span className="text-sm font-semibold">
-              {day
-                ? `${Number(day.slice(5, 7))} 月 ${Number(day.slice(8, 10))} 日`
-                : month
-                  ? `${year} 年 ${month} 月`
-                  : `${year} 年`}
-            </span>
-          </div>
-          <span className="text-xs text-muted-foreground">
-            {loading
-              ? '合计 计算中…'
-              : day
-                ? `合计 ${money(bucketMap.get(day) ?? 0)}`
-                : `合计 ${money(scopeTotal)}`}
-          </span>
-        </div>
-
-        {error && (
-          <p className="rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
-            {error}
-          </p>
-        )}
-
-        {loading && buckets.length === 0 ? (
-          <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
-            <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-            加载中…
-          </div>
-        ) : day ? (
-          /* ── 第三级：当天明细 ── */
-          detailLoading ? (
-            <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
-              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-              加载中…
+        {/* ===================== 日历视图 ===================== */}
+        {view === 'calendar' && (
+          <>
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1">
+                {(month !== null || day !== null) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (day) setDay(null)
+                      else setMonth(null)
+                    }}
+                    className="flex items-center gap-0.5 rounded-lg px-1 py-0.5 text-xs text-muted-foreground hover:bg-muted"
+                  >
+                    <ChevronLeft className="size-3.5" aria-hidden="true" />
+                    {day ? `${month} 月` : `${year} 年`}
+                  </button>
+                )}
+                <span className="text-sm font-semibold">
+                  {day
+                    ? `${Number(day.slice(5, 7))} 月 ${Number(day.slice(8, 10))} 日`
+                    : month
+                      ? `${year} 年 ${month} 月`
+                      : `${year} 年`}
+                </span>
+              </div>
+              <span className="text-xs text-muted-foreground">
+                {loading
+                  ? '合计 计算中…'
+                  : day
+                    ? `合计 ${money(bucketMap.get(day) ?? 0)}`
+                    : `合计 ${money(scopeTotal)}`}
+              </span>
             </div>
-          ) : detailError ? (
-            <p className="rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
-              {detailError}
-            </p>
-          ) : detailRows.length === 0 ? (
-            <p className="rounded-xl border border-dashed py-16 text-center text-sm text-muted-foreground">
-              这天没有{directionLabel}记录
-            </p>
-          ) : (
-            <ul className="space-y-2">
-              {detailRows.map((bill) => {
-                const main = bill.category_id ? categoryById.get(bill.category_id) : undefined
-                const sub = bill.subcategory_id
-                  ? categoryById.get(bill.subcategory_id)
-                  : undefined
-                const categoryName = sub?.name ?? main?.name
-                const tag = sourceTag(bill.source)
-                const nature = bill.transaction_nature ?? 'expense'
-                const amount = Number(bill.net_amount ?? 0)
-                const time = bjDateTime(bill.trade_time ?? '')
-                return (
-                  <li key={bill.id}>
-                    <button
-                      type="button"
-                      onClick={() => setActiveBill(bill)}
-                      className="flex w-full items-start gap-3 rounded-xl border bg-card px-3 py-2.5 text-left transition-colors hover:border-primary/50 hover:bg-muted/40"
+
+            {error && (
+              <p className="rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                {error}
+              </p>
+            )}
+
+            {loading && buckets.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" /> 加载中…
+              </div>
+            ) : day ? (
+              <DetailList
+                rows={detailRows}
+                loading={detailLoading}
+                error={detailError}
+                emptyHint={detailEmptyHint}
+                categoryById={categoryById}
+                onPick={setActiveBill}
+              />
+            ) : month ? (
+              <div className="rounded-xl border bg-card p-2">
+                <div className="grid grid-cols-7 pb-1">
+                  {WEEK_LABELS.map((label) => (
+                    <span
+                      key={label}
+                      className="py-1 text-center text-[11px] font-medium text-muted-foreground"
                     >
-                      <span className="w-10 shrink-0 pt-0.5 text-[11px] tabular-nums text-muted-foreground">
-                        {time.slice(11, 16)}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-medium">
-                          {bill.commodity?.trim() || '（无摘要）'}
-                        </p>
-                        <div className="mt-1 flex flex-wrap items-center gap-1">
-                          {categoryName && (
-                            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                              {categoryIcon(sub ?? main ?? null)} {categoryName}
-                            </span>
-                          )}
-                          {bill.creator_name && (
-                            <span
-                              className={cn(
-                                'rounded px-1.5 py-0.5 text-[10px]',
-                                creatorTagClass(bill.creator_name),
-                              )}
-                            >
-                              {bill.creator_name}
-                            </span>
-                          )}
-                          {tag && (
-                            <span
-                              className={cn('rounded px-1.5 py-0.5 text-[10px]', tag.className)}
-                            >
-                              {tag.label}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                      <span
+                      {label}
+                    </span>
+                  ))}
+                </div>
+                <div className="grid grid-cols-7 gap-1">
+                  {monthCells.map((key, index) => {
+                    if (!key) return <span key={`empty-${index}`} className="min-h-14" />
+                    const value = bucketMap.get(key) ?? 0
+                    const isMax = value > 0 && value === maxDayValue
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => setDay(key)}
                         className={cn(
-                          'shrink-0 pt-0.5 text-sm font-semibold tabular-nums',
-                          nature === 'income' ? 'text-emerald-600' : 'text-foreground',
+                          'flex min-h-14 flex-col items-center justify-center rounded-lg py-1 transition-colors',
+                          value > 0 ? 'hover:bg-muted' : 'hover:bg-muted/60',
+                          isMax && 'bg-rose-50',
+                          key === today.key && 'ring-1 ring-primary/50',
                         )}
                       >
-                        {nature === 'income' ? '+' : '-'}
-                        {amount.toFixed(2)}
-                      </span>
-                    </button>
-                  </li>
-                )
-              })}
-            </ul>
-          )
-        ) : month ? (
-          /* ── 第二级：当月每天 ── */
-          <div className="rounded-xl border bg-card p-2">
-            <div className="grid grid-cols-7 pb-1">
-              {WEEK_LABELS.map((label) => (
-                <span
-                  key={label}
-                  className="py-1 text-center text-[11px] font-medium text-muted-foreground"
-                >
-                  {label}
-                </span>
-              ))}
-            </div>
-            <div className="grid grid-cols-7 gap-1">
-              {monthCells.map((key, index) => {
-                if (!key) return <span key={`empty-${index}`} className="min-h-14" />
-                const value = bucketMap.get(key) ?? 0
-                const isMax = value > 0 && value === maxDayValue
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => setDay(key)}
-                    className={cn(
-                      'flex min-h-14 flex-col items-center justify-center rounded-lg py-1 transition-colors',
-                      value > 0 ? 'hover:bg-muted' : 'hover:bg-muted/60',
-                      isMax && 'bg-rose-50',
-                      key === today.key && 'ring-1 ring-primary/50',
-                    )}
-                  >
-                    <span className="text-[11px] text-muted-foreground">
-                      {Number(key.slice(8, 10))}
-                    </span>
-                    <span
+                        <span className="text-[11px] text-muted-foreground">
+                          {Number(key.slice(8, 10))}
+                        </span>
+                        <span
+                          className={cn(
+                            'mt-0.5 text-[11px] font-semibold tabular-nums',
+                            isMax
+                              ? 'text-rose-600'
+                              : value > 0
+                                ? 'text-foreground'
+                                : 'text-muted-foreground/50',
+                          )}
+                        >
+                          {value > 0 ? cellMoney(value) : '—'}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+                <p className="px-1 pt-2 text-[11px] text-muted-foreground">
+                  本月最高的一天以红色标出，点击任意日期查看明细
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-6">
+                {Array.from({ length: 12 }, (_, index) => index + 1).map((value) => {
+                  const key = `${year}-${pad2(value)}`
+                  const amount = bucketMap.get(key) ?? 0
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setMonth(value)}
                       className={cn(
-                        'mt-0.5 text-[11px] font-semibold tabular-nums',
-                        isMax
-                          ? 'text-rose-600'
-                          : value > 0
-                            ? 'text-foreground'
-                            : 'text-muted-foreground/50',
+                        'rounded-xl border bg-card px-2.5 py-2.5 text-left transition-colors hover:border-primary/60',
+                        key === today.monthKey && 'ring-1 ring-primary/40',
                       )}
                     >
-                      {value > 0 ? cellMoney(value) : '—'}
-                    </span>
-                  </button>
-                )
-              })}
-            </div>
-            <p className="px-1 pt-2 text-[11px] text-muted-foreground">
-              本月最高的一天以红色标出，点击任意日期查看明细
-            </p>
-          </div>
-        ) : (
-          /* ── 第一级：全年 12 个月 ── */
-          <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-6">
-            {Array.from({ length: 12 }, (_, index) => index + 1).map((value) => {
-              const key = `${year}-${pad2(value)}`
-              const amount = bucketMap.get(key) ?? 0
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setMonth(value)}
-                  className={cn(
-                    'rounded-xl border bg-card px-2.5 py-2.5 text-left transition-colors hover:border-primary/60',
-                    key === today.key.slice(0, 7) && 'ring-1 ring-primary/40',
-                  )}
-                >
-                  <p className="text-[11px] text-muted-foreground">{value} 月</p>
-                  <p
-                    className={cn(
-                      'mt-1 text-sm font-semibold tabular-nums',
-                      amount > 0 ? 'text-foreground' : 'text-muted-foreground/50',
-                    )}
+                      <p className="text-[11px] text-muted-foreground">{value} 月</p>
+                      <p
+                        className={cn(
+                          'mt-1 text-sm font-semibold tabular-nums',
+                          amount > 0 ? 'text-foreground' : 'text-muted-foreground/50',
+                        )}
+                      >
+                        {amount > 0 ? cellMoney(amount) : '—'}
+                      </p>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </>
+        )}
+
+        {/* ===================== 分类视图 ===================== */}
+        {view === 'category' && (
+          <>
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1">
+                {(catTopId || catSubId) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (catSubId) setCatSubId(null)
+                      else setCatTopId(null)
+                    }}
+                    className="flex items-center gap-0.5 rounded-lg px-1 py-0.5 text-xs text-muted-foreground hover:bg-muted"
                   >
-                    {amount > 0 ? cellMoney(amount) : '—'}
-                  </p>
-                </button>
-              )
-            })}
-          </div>
+                    <ChevronLeft className="size-3.5" aria-hidden="true" />
+                    {catSubId ? (categoryById.get(catTopId ?? '')?.name ?? '返回') : '一级分类'}
+                  </button>
+                )}
+                <span className="text-sm font-semibold">
+                  {catSubId
+                    ? categoryById.get(catSubId)?.name ?? '未匹配分类'
+                    : catTopId
+                      ? `${categoryById.get(catTopId)?.name ?? ''} · 二级`
+                      : `${year} 年${catMonth !== 'all' ? ` ${Number(catMonth)} 月` : ''}`}
+                </span>
+              </div>
+              <span className="text-xs text-muted-foreground">
+                {catSubId
+                  ? catSubRow
+                    ? `合计 ${money(catValueOf(catSubRow))} · ${catCountOf(catSubRow)} 笔`
+                    : '合计 计算中…'
+                  : catLoading
+                    ? '合计 计算中…'
+                    : `合计 ${money(catTotal)}`}
+              </span>
+            </div>
+
+            {catError && (
+              <p className="rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                {catError}
+              </p>
+            )}
+
+            {catSubId ? (
+              <DetailList
+                rows={detailRows}
+                loading={detailLoading}
+                error={detailError}
+                emptyHint={detailEmptyHint}
+                categoryById={categoryById}
+                onPick={setActiveBill}
+                footer={
+                  catSubRow && catCountOf(catSubRow) > detailRows.length
+                    ? `共 ${catCountOf(catSubRow)} 笔，这里按时间倒序只显示最近 ${detailRows.length} 笔；合计以上方金额为准`
+                    : ''
+                }
+              />
+            ) : catLoading && catRows.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" /> 加载中…
+              </div>
+            ) : visibleCatRows.length === 0 ? (
+              <p className="rounded-xl border border-dashed py-16 text-center text-sm text-muted-foreground">
+                这个范围没有{directionLabel}记录
+              </p>
+            ) : (
+              <ul className="space-y-2">
+                {visibleCatRows.map((row) => {
+                  const category = categoryById.get(row.category_id)
+                  // 二级视图里出现「一级分类自己」，说明这些行没有细分到二级
+                  const isUnsplit = Boolean(catTopId) && row.category_id === catTopId
+                  const value = catValueOf(row)
+                  return (
+                    <li key={row.category_id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (catTopId) setCatSubId(row.category_id)
+                          else setCatTopId(row.category_id)
+                        }}
+                        className="flex w-full items-center gap-3 rounded-xl border bg-card px-3 py-2.5 text-left transition-colors hover:border-primary/50 hover:bg-muted/40"
+                      >
+                        <span className="text-lg">{category?.icon || '📁'}</span>
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-sm font-medium">
+                            {category?.name ?? '未匹配分类'}
+                            {isUnsplit && (
+                              <span className="ml-1 text-[10px] text-muted-foreground">（未细分）</span>
+                            )}
+                          </p>
+                          <p className="mt-0.5 text-[11px] text-muted-foreground">
+                            {catCountOf(row)} 笔 · 占比 {percent(value, catTotal)}
+                          </p>
+                        </div>
+                        <span
+                          className={cn(
+                            'shrink-0 text-sm font-semibold tabular-nums',
+                            direction === 'income' ? 'text-emerald-600' : 'text-foreground',
+                          )}
+                        >
+                          {direction === 'income' ? '+' : '-'}
+                          {value.toFixed(2)}
+                        </span>
+                        <ChevronRight className="size-4 shrink-0 text-muted-foreground/50" aria-hidden="true" />
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+          </>
         )}
       </div>
 
-      {/* 单条明细：弹出框展示这条数据的全部字段 */}
-      <Dialog open={!!activeBill} onOpenChange={(open) => !open && setActiveBill(null)}>
+      {/* 单条明细：原始数据弹窗 */}
+      <Dialog open={Boolean(activeBill)} onOpenChange={(open) => !open && setActiveBill(null)}>
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle className="text-base">明细详情</DialogTitle>
             <DialogDescription className="text-xs">导入时保留的原始字段</DialogDescription>
           </DialogHeader>
-
           {activeBill && (
             <div className="text-sm">
-              {/* raw_data 已经包含这条记录的全部字段，不再重复展示结构化字段 */}
               {rawLoading ? (
                 <p className="flex items-center gap-1.5 py-6 text-xs text-muted-foreground">
-                  <Loader2 className="size-3 animate-spin" aria-hidden="true" />
-                  加载中…
+                  <Loader2 className="size-3 animate-spin" /> 加载中…
                 </p>
               ) : rawError ? (
                 <p className="py-6 text-xs text-destructive">{rawError}</p>
@@ -666,5 +898,107 @@ export function StatsClient() {
         </DialogContent>
       </Dialog>
     </>
+  )
+}
+
+/** 明细列表：日历的日视图与分类的二级视图共用 */
+function DetailList({
+  rows,
+  loading,
+  error,
+  emptyHint,
+  categoryById,
+  onPick,
+  footer,
+}: {
+  rows: StatBill[]
+  loading: boolean
+  error: string
+  emptyHint: string
+  categoryById: Map<string, BillCategory>
+  onPick: (bill: StatBill) => void
+  /** 列表被截断时的说明（如「共 557 笔，仅显示最近 200 笔」） */
+  footer?: string
+}) {
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
+        <Loader2 className="size-4 animate-spin" /> 加载中…
+      </div>
+    )
+  }
+  if (error) {
+    return (
+      <p className="rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+        {error}
+      </p>
+    )
+  }
+  if (rows.length === 0) {
+    return (
+      <p className="rounded-xl border border-dashed py-16 text-center text-sm text-muted-foreground">
+        {emptyHint}
+      </p>
+    )
+  }
+  return (
+    <ul className="space-y-2">
+      {rows.map((bill) => {
+        const main = bill.category_id ? categoryById.get(bill.category_id) : undefined
+        const sub = bill.subcategory_id ? categoryById.get(bill.subcategory_id) : undefined
+        const categoryName = sub?.name ?? main?.name
+        const tag = sourceTag(bill.source ?? '')
+        const nature = bill.transaction_nature ?? 'expense'
+        const amount = Number(bill.net_amount ?? 0)
+        const time = bjDateTime(bill.trade_time ?? '')
+        return (
+          <li key={bill.id}>
+            <button
+              type="button"
+              onClick={() => onPick(bill)}
+              className="flex w-full items-start gap-3 rounded-xl border bg-card px-3 py-2.5 text-left transition-colors hover:border-primary/50 hover:bg-muted/40"
+            >
+              <span className="w-10 shrink-0 pt-0.5 text-[11px] tabular-nums text-muted-foreground">
+                {time.slice(5, 10)}
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-medium">{bill.commodity?.trim() || '（无摘要）'}</p>
+                <div className="mt-1 flex flex-wrap items-center gap-1">
+                  {categoryName && (
+                    <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                      {categoryIcon(sub ?? main ?? null)} {categoryName}
+                    </span>
+                  )}
+                  {bill.creator_name && (
+                    <span className={cn('rounded px-1.5 py-0.5 text-[10px]', creatorTagClass(bill.creator_name))}>
+                      {bill.creator_name}
+                    </span>
+                  )}
+                  {tag && (
+                    <span className={cn('rounded px-1.5 py-0.5 text-[10px]', tag.className)}>
+                      {tag.label}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <span
+                className={cn(
+                  'shrink-0 pt-0.5 text-sm font-semibold tabular-nums',
+                  nature === 'income' ? 'text-emerald-600' : 'text-foreground',
+                )}
+              >
+                {nature === 'income' ? '+' : '-'}
+                {amount.toFixed(2)}
+              </span>
+            </button>
+          </li>
+        )
+      })}
+      {footer ? (
+        <li className="rounded-xl border border-dashed px-3 py-2 text-center text-[11px] text-muted-foreground">
+          {footer}
+        </li>
+      ) : null}
+    </ul>
   )
 }
