@@ -680,15 +680,20 @@ export async function insertOdsBills(params: {
   batchId: string
   /** 用户选择的原始文件名，同一批次每条记录都写入同样值 */
   fileName: string
+  /** 账单文件里的归属人（微信昵称 / 支付宝账号），优先作为登记人 */
+  ownerName?: string | null
   rows: OdsBill[]
   onProgress?: (saved: number, total: number) => void
 }): Promise<number> {
-  const { source, batchId, fileName, rows, onProgress } = params
+  const { source, batchId, fileName, ownerName, rows, onProgress } = params
   if (rows.length === 0) return 0
   const supabase = await requireSupabase()
   const familyId = await resolveFamilyId()
   if (!familyId) throw new Error('没有找到当前家庭，请重新登录后再导入')
   const creator = await resolveCreator()
+  // 登记人 = 登录名 + 账单文件里的名字（如「爸爸·张伟」），便于区分谁导入的哪份账单
+  const ownerLabel = ownerName?.trim().slice(0, 24) ?? ''
+  const creatorName = ownerLabel ? `${creator.name}·${ownerLabel}` : creator.name
 
   // 同一份账单里重复出现的行只保留最后一条；没交易单号的行无法判定重复，全部保留
   const byTradeNo = new Map<string, OdsBill>()
@@ -723,7 +728,7 @@ export async function insertOdsBills(params: {
       raw_data: row.rawData,
       category_id: row.categoryId ?? null,
       creator_id: creator.id,
-      creator_name: creator.name,
+      creator_name: creatorName,
     }))
     // 同一条交易（family_id + trade_no）已存在时覆盖旧记录，避免重复导入翻倍
     const { error } = await supabase
@@ -936,8 +941,10 @@ export type StatFilterParams = {
   categoryIds?: string[] | null
   /** 下钻选中的分类 id（一级分类会展开其全部二级分类） */
   categoryId?: string | null
-  /** 只精确匹配这个分类 id（不展开子树）：分类钻取点到某一级/二级时用 */
-  exactCategoryId?: string | null
+  /** 精确匹配一级分类下「未细分」的行（category_id = 该一级且 subcategory_id 为空） */
+  exactTopId?: string | null
+  /** 精确匹配某个二级分类（兼容老形态：category_id = 该二级且 subcategory_id 为空） */
+  exactSubId?: string | null
   /** 钻「其他」时把没有分类的账单也带出来（统计里这些行已并入「其他」） */
   includeUncategorized?: boolean
   creator?: string
@@ -1205,17 +1212,23 @@ async function resolveCategoryFilter(selectedId: string): Promise<ResolvedCatego
 async function buildStatCategoryFilter(params: {
   categoryId?: string | null
   categoryIds?: string[] | null
-  exactCategoryId?: string | null
+  exactTopId?: string | null
+  exactSubId?: string | null
   includeUncategorized?: boolean
 }): Promise<string | null> {
   // 分类钻取：只看这一个分类本身，不展开子树。
-  // 库里两种存法都有（category_id=二级 / subcategory_id=二级），两列都要匹配；
-  // 无分类的账单在统计里已并入「其他」，钻「其他」时要把它们一起带出来。
-  if (params.exactCategoryId) {
-    const parts = [
-      `category_id.eq.${params.exactCategoryId}`,
-      `subcategory_id.eq.${params.exactCategoryId}`,
-    ]
+  // 库里新数据写 category_id=一级 + subcategory_id=二级，老数据把二级写在 category_id，
+  // 所以「二级」和「一级未细分」必须用不同条件，否则会互相串数据。
+  if (params.exactSubId) {
+    const id = params.exactSubId
+    // 新形态写在 subcategory_id；老形态写在 category_id 且没有下钻到二级
+    return `subcategory_id.eq.${id},and(category_id.eq.${id},subcategory_id.is.null)`
+  }
+  if (params.exactTopId) {
+    const id = params.exactTopId
+    // 一级的「未细分」：只算直接记在该一级、没有细分到二级的行
+    const parts = [`and(category_id.eq.${id},subcategory_id.is.null)`]
+    // 无分类的账单在统计里并入「其他」，钻「其他」时一起带出
     if (params.includeUncategorized) parts.push('category_id.is.null')
     return parts.join(',')
   }

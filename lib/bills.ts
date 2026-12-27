@@ -201,6 +201,22 @@ export function findRawHeaderRow(sheet: unknown[][]): number {
   throw new Error('没找到表头行：文件第一列没有「交易时间」，请确认是微信 / 支付宝官方导出的账单')
 }
 
+/**
+ * 从账单文件的说明行里取「账单归属人」。
+ * 微信导出件头部有「微信昵称：[XXX]」，支付宝导出件头部有「账号:[XXX]」，
+ * 它们才是这份账单真正的主人，比当前登录账号更适合作「登记人」。
+ */
+export function extractBillOwner(sheet: unknown[][], headerIndex: number): string | null {
+  const limit = Math.min(headerIndex, 40)
+  for (let i = 0; i < limit; i += 1) {
+    const line = (sheet[i] ?? []).map((cell) => cellText(cell)).join(' ')
+    const match = line.match(/(?:微信昵称|昵称|账号|账户)\s*[:：]\s*\[?([^\]\s,，]{1,40})\]?/)
+    const value = match?.[1]?.trim()
+    if (value) return value
+  }
+  return null
+}
+
 /** 一行对应 bill_ods 的物理列；rawData 保留该行完整原始 JSON */
 export type OdsBill = {
   tradeTime: string | null

@@ -10,6 +10,7 @@ import {
   buildOdsRows,
   creatorTagClass,
   describeBillError,
+  extractBillOwner,
   findRawHeaderRow,
   isMissingBillTable,
   newBatchId,
@@ -649,6 +650,9 @@ export function BillsClient() {
       const parsedRows = buildOdsRows(sheet, headerIndex, source)
       if (parsedRows.length === 0) throw new Error('表头之后没有数据行，请确认文件是否完整')
 
+      // 账单归属人取自文件头部（微信昵称 / 支付宝账号），取不到再退回登录账号
+      const ownerName = extractBillOwner(sheet, headerIndex)
+
       const batchId = newBatchId()
       setPhase('saving')
       setPercent(0)
@@ -660,6 +664,7 @@ export function BillsClient() {
         source,
         batchId,
         fileName: file.name,
+        ownerName,
         rows: parsedRows,
         onProgress: (saved, total) => {
           savedSoFar = saved

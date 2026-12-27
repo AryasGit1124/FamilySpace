@@ -272,17 +272,21 @@ export function StatsClient() {
   // 明细列表的目标：日历的某一天，或分类视图的某个二级分类
   const detailTarget = useMemo(() => {
     if (view === 'calendar' && day) {
-      return { kind: 'day' as const, date: day, includeUncategorized: false }
+      return { kind: 'day' as const, date: day }
     }
     if (view === 'category' && catSubId) {
-      return {
-        kind: 'cat' as const,
-        id: catSubId,
-        includeUncategorized: catSubId === uncategorizedTopId,
+      // 点到的 id 就是当前一级分类，说明点的是「未细分」那一行
+      if (catSubId === catTopId) {
+        return {
+          kind: 'catTop' as const,
+          id: catSubId,
+          includeUncategorized: catSubId === uncategorizedTopId,
+        }
       }
+      return { kind: 'catSub' as const, id: catSubId }
     }
     return null
-  }, [view, day, catSubId, uncategorizedTopId])
+  }, [view, day, catSubId, catTopId, uncategorizedTopId])
 
   useEffect(() => {
     if (!detailTarget) {
@@ -302,20 +306,22 @@ export function StatsClient() {
           year,
           ...(detailTarget.kind === 'day'
             ? { date: detailTarget.date, categoryId: effectiveCategoryId || null }
-            : {
-                month: catMonth,
-                // 收入全部归「其他」，收入方向下钻「其他」时不再按分类过滤
-                exactCategoryId:
-                  detailTarget.includeUncategorized && direction === 'income'
-                    ? null
-                    : detailTarget.id,
-                includeUncategorized: detailTarget.includeUncategorized,
-              }),
+            : detailTarget.kind === 'catTop'
+              ? {
+                  month: catMonth,
+                  // 收入全部归「其他」且不区分细分类，收入方向下钻时直接按方向取全部
+                  exactTopId:
+                    detailTarget.includeUncategorized && direction === 'income'
+                      ? null
+                      : detailTarget.id,
+                  includeUncategorized: detailTarget.includeUncategorized,
+                }
+              : { month: catMonth, exactSubId: detailTarget.id }),
           creator,
           nature: direction,
           // 分类视图的金额下限筛选同样作用在明细上，保证和上方分类合计同口径
           minAmount:
-            detailTarget.kind === 'cat' && catMinAmount ? Number(catMinAmount) : undefined,
+            detailTarget.kind !== 'day' && catMinAmount ? Number(catMinAmount) : undefined,
           offset: 0,
           limit: 200,
         })
